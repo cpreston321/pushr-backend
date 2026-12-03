@@ -2,7 +2,7 @@ import { httpRouter } from 'convex/server';
 import { BACKEND_VERSION, FEATURES, MIN_APP_VERSION } from './lib/version';
 import { unsafeCallbackReason } from './lib/safeUrl';
 import { SELF_HOSTED } from './lib/deployment';
-import { appleSignInEnabled } from './lib/features';
+import { appleSignInEnabled, googleClientId } from './lib/features';
 import { httpAction, type ActionCtx } from './_generated/server';
 import { api, internal } from './_generated/api';
 import { authComponent, createAuth } from './auth';
@@ -10,8 +10,11 @@ import { sendNotification, type LiveActivityPayload, type SendArgs } from './lib
 import { githubAdapter } from './hooks/github';
 import { sentryAdapter } from './hooks/sentry';
 import { grafanaAdapter } from './hooks/grafana';
+import { stripeAdapter } from './hooks/stripe';
+import { vercelAdapter } from './hooks/vercel';
+import { uptimeKumaAdapter } from './hooks/uptimeKuma';
 import type { Adapter } from './hooks/types';
-import { verifyHmacSha256 } from './hooks/verifySignature';
+import { verifyHmacSha1, verifyHmacSha256, verifyStripeSignature } from './hooks/verifySignature';
 import { layoutActions, MAX_ACTIONS, type NotifAction } from './lib/actionsLayout';
 import { REPLACE_KEY_MAX_LENGTH } from './lib/replace';
 import { fitHookNotification, notifyLimitError } from './lib/notifyLimits';
@@ -352,7 +355,7 @@ http.route({ path: '/notify', method: 'POST', handler: notifyHandler });
 /**
  * Webhook adapters.
  *
- * POST /hooks/{github,sentry,grafana}
+ * POST /hooks/{github,sentry,grafana,stripe,vercel,uptime-kuma}
  *   Auth: Authorization: Bearer <pshr_…>
  *         — or —
  *         ?token=<pshr_…> in the query string (for services that can't
@@ -360,19 +363,25 @@ http.route({ path: '/notify', method: 'POST', handler: notifyHandler });
  *
  *   If the source app has a `webhookSecret` set, the signature header for
  *   the provider is verified (GitHub: X-Hub-Signature-256 sha256=<hex>;
- *   Sentry: Sentry-Hook-Signature <hex>). Otherwise only the bearer token
- *   is checked. Grafana doesn't natively sign webhooks, so for Grafana the
- *   bearer is the only authenticator — DO NOT expose a Grafana hook URL
- *   anywhere a third party could reach it.
+ *   Sentry: Sentry-Hook-Signature <hex>; Stripe: Stripe-Signature t=,v1=;
+ *   Vercel: x-vercel-signature, HMAC-SHA1). Otherwise only the bearer token
+ *   is checked. Grafana and Uptime Kuma don't sign webhooks, so for them the
+ *   bearer is the only authenticator — DO NOT expose those hook URLs
+ *   anywhere a third party could reach them.
  *
  * The adapter normalizes the provider payload to {title, body, priority,
  * url, data, image, action, eventType} and the rest of /notify's plumbing
  * (quotas, delivery, ack, receipts) applies unchanged.
  */
-const SIGNATURE_HEADER: Record<string, string | null> = {
-  github: 'x-hub-signature-256',
-  sentry: 'sentry-hook-signature',
-  grafana: null
+type VerifySignature = (rawBody: string, headers: Headers, secret: string) => Promise<boolean>;
+
+const VERIFY: Record<string, VerifySignature | null> = {
+  github: (body, h, secret) => verifyHmacSha256(body, h.get('x-hub-signature-256'), secret),
+  sentry: (body, h, secret) => verifyHmacSha256(body, h.get('sentry-hook-signature'), secret),
+  stripe: (body, h, secret) => verifyStripeSignature(body, h.get('stripe-signature'), secret),
+  vercel: (body, h, secret) => verifyHmacSha1(body, h.get('x-vercel-signature'), secret),
+  grafana: null,
+  'uptime-kuma': null
 };
 
 function makeHookHandler(provider: string, adapter: Adapter) {
@@ -398,20 +407,14 @@ function makeHookHandler(provider: string, adapter: Adapter) {
     // for providers that sign their payloads. (The bearer token already
     // authenticates the request — verifying the signature lets the app's
     // owner detect replay/forwarding attacks.)
-    //
-    //   github  → X-Hub-Signature-256: sha256=<hex>
-    //   sentry  → Sentry-Hook-Signature: <hex>
-    //   grafana → no native signature; relies on bearer auth alone
-    const sigHeader = SIGNATURE_HEADER[provider];
-    if (sigHeader) {
+    const verify = VERIFY[provider];
+    if (verify) {
       const secret: string | null = await ctx.runQuery(
         internal.notifyInternal.webhookSecretForToken,
         { token, provider }
       );
-      if (secret) {
-        const sig = req.headers.get(sigHeader);
-        const ok = await verifyHmacSha256(rawBody, sig, secret);
-        if (!ok) return json({ error: 'Invalid signature' }, 401);
+      if (secret && !(await verify(rawBody, req.headers, secret))) {
+        return json({ error: 'Invalid signature' }, 401);
       }
     }
 
@@ -453,6 +456,21 @@ http.route({
   path: '/hooks/grafana',
   method: 'POST',
   handler: makeHookHandler('grafana', grafanaAdapter)
+});
+http.route({
+  path: '/hooks/stripe',
+  method: 'POST',
+  handler: makeHookHandler('stripe', stripeAdapter)
+});
+http.route({
+  path: '/hooks/vercel',
+  method: 'POST',
+  handler: makeHookHandler('vercel', vercelAdapter)
+});
+http.route({
+  path: '/hooks/uptime-kuma',
+  method: 'POST',
+  handler: makeHookHandler('uptime-kuma', uptimeKumaAdapter)
 });
 
 
@@ -686,6 +704,9 @@ http.route({
         version: BACKEND_VERSION,
         selfHosted: SELF_HOSTED,
         appleSignIn: appleSignInEnabled(),
+        // The Android app asks Google for a token for this client, so it's sent along.
+        googleSignIn: googleClientId() !== null,
+        googleClientId: googleClientId() ?? undefined,
         features: FEATURES,
         minAppVersion: MIN_APP_VERSION
       },
@@ -761,6 +782,17 @@ function asNumber(v: unknown): number | undefined {
 }
 function isObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+/**
+ * Convex rejects field names starting with `$`, and RevenueCat's reserved
+ * subscriber attributes ($email, $attConsentStatus, …) use them, so they're
+ * kept as `rc_email` and so on.
+ */
+function storable(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(storable);
+  if (!isObject(v)) return v;
+  return Object.fromEntries(Object.entries(v).map(([k, val]) => [k.startsWith('$') ? `rc_${k.slice(1)}` : k, storable(val)]));
 }
 
 /**

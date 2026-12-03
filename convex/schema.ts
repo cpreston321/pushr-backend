@@ -310,8 +310,11 @@ export default defineSchema({
     sourceAppId: v.id('sourceApps'),
     /** Start of the one-minute window `count` belongs to. */
     windowStart: v.number(),
-    count: v.number()
-  }).index('by_sourceApp', ['sourceAppId']),
+    count: v.number(),
+    shard: v.optional(v.number())
+  })
+    .index('by_sourceApp', ['sourceAppId'])
+    .index('by_sourceApp_shard', ['sourceAppId', 'shard']),
 
   idempotencyKeys: defineTable({
     sourceAppId: v.id('sourceApps'),

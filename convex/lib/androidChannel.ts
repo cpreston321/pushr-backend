@@ -29,8 +29,6 @@ export const ANDROID_CRITICAL_CHANNEL = 'pushr.critical';
 export const ANDROID_SILENT_CHANNEL = 'pushr.silent';
 /** The system notification sound. */
 export const ANDROID_DEFAULT_CHANNEL = 'pushr.sound.default';
-/** Ongoing Live Update notifications; created by the app's native module. */
-export const ANDROID_LIVE_CHANNEL = 'pushr.live';
 
 const KNOWN = new Set<string>(ANDROID_SOUND_IDS);
 

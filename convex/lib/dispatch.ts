@@ -1,7 +1,6 @@
-import type { ActionCtx } from '../_generated/server';
+import type { ActionCtx, MutationCtx } from '../_generated/server';
 import type { Id } from '../_generated/dataModel';
 import { internal } from '../_generated/api';
-import { pushPool } from './workpools';
 import type { NormalizedNotification } from '../hooks/types';
 
 export type LiveActivityPayload = {
@@ -36,89 +35,93 @@ export type SendArgs = {
 };
 
 /**
- * Ingest → schedule delivery → schedule the first ack check. Shared by
- * /notify, the provider hooks and the MCP connector. Throws the ingest's
- * ConvexErrors (INVALID_TOKEN, QUOTA_EXCEEDED, …) for the caller to map.
+ * Ingest, with delivery, forwarders and the first ack check scheduled in the
+ * same transaction, so the push starts one hop after the request and a
+ * notification is never stored without its delivery. Shared by /notify, the
+ * provider hooks and the MCP connector. Throws the ingest's ConvexErrors
+ * (INVALID_TOKEN, QUOTA_EXCEEDED, …) for the caller to map.
  */
 export async function sendNotification(
   ctx: ActionCtx,
   args: SendArgs
 ): Promise<{ notificationId: Id<'notifications'>; scheduledFor: number | null; replayed: boolean }> {
-  const { notificationId, replayed, scheduledFor, ack } = await ctx.runMutation(internal.notifyInternal.ingest, {
-    token: args.token,
-    sourceAppId: args.sourceAppId,
-    title: args.normalized.title,
-    body: args.normalized.body,
-    priority: args.normalized.priority,
-    url: args.normalized.url,
-    appUrl: args.normalized.appUrl,
-    data: args.normalized.data,
-    image: args.normalized.image,
-    action: args.normalized.action,
-    actions: args.normalized.actions,
-    ack: args.ack,
-    liveActivity: args.liveActivity,
-    replaceKey: args.replaceKey,
-    critical: args.critical,
-    webhookProvider: args.webhookProvider,
-    webhookEventType: args.webhookEventType ?? args.normalized.eventType,
-    idempotencyKey: args.idempotencyKey,
-    deliverAt: args.deliverAt
-  });
-
-  // A replay must not schedule anything: the original request already
-  // enqueued delivery, forwarders and the ack check. Scheduling again is
-  // exactly the double-push the key exists to prevent.
+  const { notificationId, replayed, scheduledFor } = await retryOnConflict(() =>
+    ctx.runMutation(internal.notifyInternal.ingest, {
+      token: args.token,
+      sourceAppId: args.sourceAppId,
+      title: args.normalized.title,
+      body: args.normalized.body,
+      priority: args.normalized.priority,
+      url: args.normalized.url,
+      appUrl: args.normalized.appUrl,
+      data: args.normalized.data,
+      image: args.normalized.image,
+      action: args.normalized.action,
+      actions: args.normalized.actions,
+      ack: args.ack,
+      liveActivity: args.liveActivity,
+      replaceKey: args.replaceKey,
+      critical: args.critical,
+      webhookProvider: args.webhookProvider,
+      webhookEventType: args.webhookEventType ?? args.normalized.eventType,
+      idempotencyKey: args.idempotencyKey,
+      deliverAt: args.deliverAt,
+      schedule: true
+    })
+  );
   if (replayed) return { notificationId, scheduledFor: scheduledFor ?? null, replayed: true };
+  return { notificationId, scheduledFor: args.deliverAt ?? null, replayed: false };
+}
 
+/**
+ * Convex retries a conflicting mutation itself, but gives up under a burst
+ * from one app. A mutation that failed this way committed nothing, so running
+ * it again can't double-send.
+ */
+async function retryOnConflict<T>(run: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await run();
+    } catch (err) {
+      const conflict = err instanceof Error && /changed while this mutation was being run/.test(err.message);
+      if (!conflict || attempt >= 3) throw err;
+      await new Promise((r) => setTimeout(r, 50 * attempt + Math.random() * 100));
+    }
+  }
+}
+
+/**
+ * Device delivery, forwarders and the first ack check for a new
+ * notification. A replay must not get here: the original request already
+ * scheduled all of it, and scheduling again is the double push the
+ * idempotency key exists to prevent.
+ */
+export async function scheduleDelivery(
+  ctx: MutationCtx,
+  notificationId: Id<'notifications'>,
+  opts: { deliverAt?: number; liveActivity: boolean; ack?: { timeoutSec: number } }
+): Promise<void> {
   // A Live Activity step shows on the Lock Screen and Dynamic Island in
   // place of a banner; apns.dispatch sends the banner only when no device
   // can take the activity.
-  if (args.deliverAt && args.deliverAt > Date.now() + 1_000) {
-    if (!args.liveActivity) {
-      await ctx.scheduler.runAt(args.deliverAt, internal.expoPush.deliver, {
-        notificationId
-      });
-    }
-    if (args.liveActivity) {
-      await ctx.scheduler.runAt(args.deliverAt, internal.apns.dispatch, {
-        notificationId
-      });
-    }
-    // Forwarders (Slack/Discord) fire at the same time as device delivery —
-    // a Pro/self-hosted feature, no-op when the source app has no
-    // forwarders configured.
-    await ctx.scheduler.runAt(args.deliverAt, internal.forwarders.fanOut, {
+  const later = opts.deliverAt !== undefined && opts.deliverAt > Date.now() + 1_000 ? opts.deliverAt : null;
+  if (later !== null) {
+    await ctx.scheduler.runAt(later, opts.liveActivity ? internal.apns.dispatch : internal.expoPush.deliver, {
       notificationId
     });
+  } else if (opts.liveActivity) {
+    await ctx.scheduler.runAfter(0, internal.apns.dispatch, { notificationId });
   } else {
-    if (!args.liveActivity) {
-      await pushPool.enqueueAction(ctx, internal.expoPush.deliver, {
-        notificationId
-      });
-    }
-    if (args.liveActivity) {
-      // APNs Live Activity — sent directly, not via Expo Push.
-      await ctx.scheduler.runAfter(0, internal.apns.dispatch, {
-        notificationId
-      });
-    }
-    await ctx.scheduler.runAfter(0, internal.forwarders.fanOut, {
-      notificationId
-    });
+    // Not enqueued here: the pool's enqueue writes state every push shares,
+    // and inside ingest a burst conflicted on it until requests failed.
+    await ctx.scheduler.runAfter(0, internal.notifyInternal.enqueueDelivery, { notificationId });
   }
-
-  // The ack the notification ended up with: the sender's, or one on-call added.
-  if (ack) {
-    // First escalation check fires `timeoutSec` after the initial send.
-    // Anchor it on the scheduled delivery time so a future `deliverAt`
-    // notification still gets a sane window.
-    const baseline = args.deliverAt && args.deliverAt > Date.now() ? args.deliverAt : Date.now();
-    await ctx.scheduler.runAt(baseline + ack.timeoutSec * 1000, internal.ack.checkAck, {
-      notificationId
-    });
+  // Forwarders (Slack/Discord) fire with device delivery; a no-op when the
+  // app has none.
+  await ctx.scheduler.runAt(later ?? Date.now(), internal.forwarders.fanOut, { notificationId });
+  // The first escalation check, `timeoutSec` after the push goes out.
+  if (opts.ack) {
+    const baseline = opts.deliverAt && opts.deliverAt > Date.now() ? opts.deliverAt : Date.now();
+    await ctx.scheduler.runAt(baseline + opts.ack.timeoutSec * 1000, internal.ack.checkAck, { notificationId });
   }
-
-
-  return { notificationId, scheduledFor: args.deliverAt ?? null, replayed: false };
 }

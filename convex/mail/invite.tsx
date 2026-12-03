@@ -28,7 +28,7 @@ const ROLE: Record<InviteProps['role'], { label: string; can: string }> = {
 
 const heading = (p: InviteProps) => `${firstName(p.inviterName)} invited you to ${p.appName}`;
 const body = (p: InviteProps) =>
-  `Open this on your iPhone to get ${p.appName}'s pushes there. New to pushr? Install it from the page that opens, then tap the button again.`;
+  `Open this on your phone to get ${p.appName}'s pushes there. New to pushr? Install it from the page that opens, then tap the button again.`;
 const footnote = (p: InviteProps) => `This invite is for ${p.to} and expires in 30 days. If you weren't expecting it, ignore this email.`;
 
 export const subject = (p: InviteProps) => `${p.inviterName} invited you to ${p.appName} on pushr`;
@@ -53,7 +53,7 @@ export default function InviteEmail(p: InviteProps) {
   return (
     <Layout
       heading={heading(p)}
-      preview={`${p.inviterName} shared ${p.appName} with you. Get its pushes on your iPhone.`}
+      preview={`${p.inviterName} shared ${p.appName} with you. Get its pushes on your phone.`}
       body={body(p)}
       cta={{ label: `Join ${p.appName}`, url: p.link }}
       footnote={footnote(p)}

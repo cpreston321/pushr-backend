@@ -24,7 +24,9 @@ async function decorateApp(
   ctx: Parameters<typeof getSourceAppRole>[0],
   app: Doc<'sourceApps'>,
   role: 'owner' | 'editor' | 'viewer',
-  userId: string
+  userId: string,
+  /** Shared across a list, so the owner's plan is read once. */
+  isPaused?: (app: Doc<'sourceApps'>) => Promise<boolean>
 ) {
   // Why pushes from this app aren't reaching the caller: the owner has more
   // apps than their plan sends from, or more members than it has seats.
@@ -58,7 +60,8 @@ export const listMine = query({
     const userId = await requireAuth(ctx);
     const accessible = await listAccessibleSourceApps(ctx, userId);
     const sorted = accessible.toSorted((a, b) => b.app.createdAt - a.app.createdAt);
-    return await Promise.all(sorted.map(({ app, role }) => decorateApp(ctx, app, role, userId)));
+    let isPaused: ((app: Doc<'sourceApps'>) => Promise<boolean>) | undefined;
+    return await Promise.all(sorted.map(({ app, role }) => decorateApp(ctx, app, role, userId, isPaused)));
   }
 });
 

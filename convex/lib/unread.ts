@@ -17,3 +17,9 @@ export function countUnreadEntries(rows: Doc<'notifications'>[]): number {
   }
   return n;
 }
+
+/**
+ * The most an unread count reports: it's only shown as a badge, and counting
+ * past this read hundreds of rows per app on every push and every change.
+ */
+export const UNREAD_CAP = 99;

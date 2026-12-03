@@ -3,7 +3,7 @@ import { internalQuery, type QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { listAccessibleSourceApps, memberCanAct, pushRecipients } from './lib/sharing';
 import { soundFor } from './userPrefs';
-import { countUnreadEntries } from './lib/unread';
+import { UNREAD_CAP, countUnreadEntries } from './lib/unread';
 
 // Queries used by the expoPush.ts actions, which can't read the database themselves.
 
@@ -27,14 +27,16 @@ async function unreadCount(ctx: QueryCtx, ownerId: string): Promise<number> {
   const accessible = await listAccessibleSourceApps(ctx, ownerId);
   let total = 0;
   for (const { app } of accessible) {
+    if (total >= UNREAD_CAP) break;
     const unread = await ctx.db
       .query('notifications')
       .withIndex('by_sourceApp_read', (q) => q.eq('sourceAppId', app._id).eq('readAt', undefined))
       .filter((q) => q.neq(q.field('pending'), true))
-      .take(500);
+      .order('desc')
+      .take(UNREAD_CAP - total);
     total += countUnreadEntries(unread);
   }
-  return total;
+  return Math.min(total, UNREAD_CAP);
 }
 
 export const getNotification = internalQuery({

@@ -211,7 +211,7 @@ export const markInvalid = internalMutation({
     await queueEmail(
       ctx,
       phoneStoppedEmail(owner.email, {
-        phoneName: device.name || device.model || 'your iPhone',
+        phoneName: device.name || device.model || 'your phone',
         lastSeenAt: device.lastSeenAt,
         otherPhones: others.length
       })

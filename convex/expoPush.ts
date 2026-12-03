@@ -6,7 +6,7 @@ import { internalAction } from './_generated/server';
 import { internal } from './_generated/api';
 import type { Doc, Id } from './_generated/dataModel';
 import { categoryForActions, layoutActions, type NotifAction } from './lib/actionsLayout';
-import { ANDROID_DEFAULT_CHANNEL, ANDROID_LIVE_CHANNEL, androidChannelFor } from './lib/androidChannel';
+import { ANDROID_DEFAULT_CHANNEL, androidChannelFor } from './lib/androidChannel';
 
 type ExpoMessage = {
   to: string;
@@ -236,13 +236,20 @@ export const deliver = internalAction({
         subtitle: shape.subtitle,
         body: shape.body,
         data: shape.data,
-        priority,
+        // Expo sends anything below 'high' to FCM as normal priority, which
+        // Android holds while the phone idles (minutes, in Doze). Every pushr
+        // push shows a notification, the case FCM's high priority is for; how
+        // loud it is comes from the channel.
+        priority: d.platform === 'android' ? 'high' : priority,
         // A critical alert plays its sound even with the ringer off.
         sound: critical ? { critical: true, name: typeof sound === 'string' ? sound : 'default', volume: 1 } : sound,
         channelId: androidChannelFor({ sound, critical }),
         categoryId: shape.categoryId,
         badge: badges[d.ownerId],
-        richContent: richImage ? { image: richImage } : undefined,
+        // On Android an image makes Expo send an FCM notification message, which
+        // FCM draws by itself: no action buttons, the logo as a big picture. The
+        // app draws the logo and any attached image from `data` instead.
+        richContent: richImage && d.platform !== 'android' ? { image: richImage } : undefined,
         mutableContent: true,
         interruptionLevel: critical ? 'critical' : level,
         // Wake the main app in the background for Live Activity flows so the
@@ -383,8 +390,10 @@ type LiveUpdateContext = {
  * Send a Live Activity step (start, update or end) to the source app's
  * Android devices. Android has no ActivityKit, so the app shows the step as an
  * ongoing notification with a progress bar (packages/live-activity, channel
- * `pushr.live`). The push is data-only (no title, body or sound), which FCM
- * hands to the app's background task instead of showing a banner.
+ * `pushr.live`). The push is data-only (no title, body, sound or channel), which
+ * FCM hands to the app's background task instead of showing a banner. Any
+ * notification field, `channelId` included, makes Expo send a notification
+ * message, which FCM shows by itself, blank, while the app is in the background.
  *
  * Called by `apns.dispatch` for every step, whether or not APNs is set up.
  * Each Android device gets a delivery row like any push, so `deliver`'s banner
@@ -426,8 +435,7 @@ export const deliverLiveUpdate = internalAction({
         chunk.map((p) => ({
           to: p.device.expoPushToken,
           data: { pushrLiveUpdate },
-          priority: 'high',
-          channelId: ANDROID_LIVE_CHANNEL
+          priority: 'high'
         }))
       );
       const invalidDeviceIds: Id<'devices'>[] = [];

@@ -15,7 +15,7 @@ import { getSourceAppRole, listAccessibleSourceApps } from './lib/sharing';
 import { publicAction, type NotifAction } from './lib/actionsLayout';
 import { touchLastUsed } from './lib/lastUsed';
 import { HISTORY_MAX, supersedeEarlier } from './lib/replace';
-import { countUnreadEntries } from './lib/unread';
+import { UNREAD_CAP, countUnreadEntries } from './lib/unread';
 import { deleteNotificationCascade } from './lib/notificationCascade';
 import { hideFromMember, inMemberFeed } from './lib/hiddenNotifications';
 import type { Doc, Id } from './_generated/dataModel';
@@ -411,15 +411,17 @@ export const unreadCount = query({
     const accessible = await listAccessibleSourceApps(ctx, userId);
     let total = 0;
     for (const access of accessible) {
+      if (total >= UNREAD_CAP) break;
       const unread = await ctx.db
         .query('notifications')
         .withIndex('by_sourceApp_read', (q) => q.eq('sourceAppId', access.app._id).eq('readAt', undefined))
         .filter((q) => q.neq(q.field('pending'), true))
-        .take(500);
+        .order('desc')
+        .take(UNREAD_CAP - total);
       const shown = await Promise.all(unread.map((n) => inMemberFeed(ctx, userId, access, n)));
       total += countUnreadEntries(unread.filter((_, i) => shown[i]));
     }
-    return total;
+    return Math.min(total, UNREAD_CAP);
   }
 });
 

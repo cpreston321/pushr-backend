@@ -5,6 +5,9 @@ import { touchLastUsed } from './lib/lastUsed';
 import { supersedeEarlier } from './lib/replace';
 import { escalationFor } from './lib/onCall';
 import { chargeNotifyRate } from './lib/notifyRate';
+import { scheduleDelivery } from './lib/dispatch';
+import { pushPool } from './lib/workpools';
+import { internal } from './_generated/api';
 
 const liveActivityValidator = v.object({
   action: v.union(v.literal('start'), v.literal('update'), v.literal('end')),
@@ -89,7 +92,9 @@ export const ingest = internalMutation({
     /** Caller-supplied replay guard, from the `Idempotency-Key` header. */
     idempotencyKey: v.optional(v.string()),
     /** Only stored, so a replay can echo the original response exactly. */
-    deliverAt: v.optional(v.number())
+    deliverAt: v.optional(v.number()),
+    /** Schedule delivery in this transaction (lib/dispatch.ts sendNotification). */
+    schedule: v.optional(v.boolean())
   },
   returns: v.object({
     notificationId: v.id('notifications'),
@@ -230,6 +235,14 @@ export const ingest = internalMutation({
       });
     }
 
+    if (args.schedule) {
+      await scheduleDelivery(ctx, notificationId, {
+        deliverAt: args.deliverAt,
+        liveActivity: !!args.liveActivity,
+        ack
+      });
+    }
+
     return { notificationId, ownerId: app.ownerId, ack };
   }
 });
@@ -243,6 +256,15 @@ export const ingest = internalMutation({
  * for that provider — both cases skip signature verification (the caller's
  * subsequent ingest call will surface INVALID_TOKEN consistently).
  */
+export const enqueueDelivery = internalMutation({
+  args: { notificationId: v.id('notifications') },
+  returns: v.null(),
+  handler: async (ctx, { notificationId }) => {
+    await pushPool.enqueueAction(ctx, internal.expoPush.deliver, { notificationId });
+    return null;
+  }
+});
+
 export const webhookSecretForToken = internalQuery({
   args: { token: v.string(), provider: v.string() },
   returns: v.union(v.null(), v.string()),

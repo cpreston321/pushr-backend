@@ -1,6 +1,6 @@
 ---
 name: pushr-alerts
-description: Set up urgent, on-call style alerting with pushr: priorities that break through Focus, ack-or-escalate pushes that re-alert until acknowledged, on-call rotations that escalate from one teammate to the next, critical alerts that ring through mute, quiet hours, and webhook adapters that turn GitHub, Sentry and Grafana events into pushes without code. Use when the user asks to "page me", "wake me up if prod goes down", "keep alerting until I respond", "on-call alerts", "escalate to my teammate", "ring even on silent", "forward GitHub/Sentry/Grafana to pushr", or "don't bother me at night unless it's critical".
+description: Set up urgent, on-call style alerting with pushr: priorities that break through Focus, ack-or-escalate pushes that re-alert until acknowledged, on-call rotations that escalate from one teammate to the next, critical alerts that ring through mute, quiet hours, and webhook adapters that turn GitHub, Sentry, Grafana, Stripe, Vercel and Uptime Kuma events into pushes without code. Use when the user asks to "page me", "wake me up if prod goes down", "keep alerting until I respond", "on-call alerts", "escalate to my teammate", "ring even on silent", "forward GitHub/Sentry/Grafana/Stripe/Vercel/Uptime Kuma to pushr", "tell me when a payment fails", or "don't bother me at night unless it's critical".
 ---
 
 # Alerts, escalation and webhooks with pushr
@@ -104,6 +104,9 @@ header or in the URL:
 $PUSHR_URL/hooks/github?token=$PUSHR_TOKEN
 $PUSHR_URL/hooks/sentry?token=$PUSHR_TOKEN
 $PUSHR_URL/hooks/grafana?token=$PUSHR_TOKEN
+$PUSHR_URL/hooks/stripe?token=$PUSHR_TOKEN
+$PUSHR_URL/hooks/vercel?token=$PUSHR_TOKEN
+$PUSHR_URL/hooks/uptime-kuma?token=$PUSHR_TOKEN
 ```
 
 Prefer `Authorization: Bearer $PUSHR_TOKEN` where the provider allows custom
@@ -142,10 +145,34 @@ when it clears. Severity label → priority: `info` 5, `warning` 6,
 `high`/`error` 8, `critical`/`emergency` 9, anything else 6. Grafana doesn't
 sign payloads, so the token is the only authentication.
 
+### Stripe
+
+Developers → Webhooks → Add endpoint → URL above; subscribe only to the
+events wanted. Amounts are formatted in the event's currency; test-mode events
+say "(test)". Payments, checkouts, paid invoices, refunds and subscriptions 5;
+failed payments 7; new disputes and failed payouts 8; any other event 4,
+titled after its type.
+
+### Vercel
+
+Team Settings → Webhooks → Create Webhook → URL above, with the deployment
+events. `deployment.error` is 8 for production and 6 for previews; succeeded,
+ready and promoted 5; created and canceled 4. The body is the commit message
+and branch, and the push links to the deployment.
+
+### Uptime Kuma
+
+Settings → Notifications → Webhook, Request Body `application/json`, URL
+above. "{name} is down" 8 with Kuma's message; "is up" 5 with the response
+time; "is pending" 6; "is in maintenance" 4. Not signed, so the token is the
+only authentication.
+
 ### Signing secrets
 
-GitHub (`X-Hub-Signature-256`, `sha256=<hex>`) and Sentry
-(`Sentry-Hook-Signature`, hex) can sign deliveries. Set the same secret in
+GitHub (`X-Hub-Signature-256`, `sha256=<hex>`), Sentry
+(`Sentry-Hook-Signature`, hex), Stripe (`Stripe-Signature`,
+`t=<unix>,v1=<hex>`, refused after 5 minutes) and Vercel
+(`x-vercel-signature`, HMAC-SHA1 hex) can sign deliveries. Set the same secret in
 the provider and in pushr (source app → **API & token** → **Webhook
 integrations**); unsigned or mismatched deliveries then get
 `401 { "error": "Invalid signature" }`.

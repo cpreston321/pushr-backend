@@ -3,7 +3,7 @@
  * can tell which version a self-hosted server runs. Bumped by
  * `bun scripts/release.ts backend <version>`.
  */
-export const BACKEND_VERSION = '1.0.0';
+export const BACKEND_VERSION = '1.1.0';
 
 /**
  * What this server can do, for the app to show only what works against it.
@@ -18,6 +18,7 @@ export const FEATURES = [
   'memberClear',
   'android-sounds',
   'android-live-updates',
+  'hooks-stripe-vercel-kuma',
 ] as const;
 
 /**

@@ -10,7 +10,7 @@ import authConfig from './auth.config';
 import schema from './betterAuth/schema';
 import { passwordChangedEmail, resetPasswordEmail, verifyEmailEmail, welcomeEmail, type Email } from './lib/email';
 import { SELF_HOSTED } from './lib/deployment';
-import { appleSignInEnabled } from './lib/features';
+import { appleSignInEnabled, googleClientId } from './lib/features';
 
 const DASHBOARD_URL = process.env.DASHBOARD_URL ?? 'https://app.pushr.sh';
 
@@ -67,13 +67,24 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => ({
       );
     }
   },
-  // Only registered where Sign in with Apple is on (lib/features.ts), so a
-  // self-hosted server refuses Apple sign-ins rather than just hiding the button.
-  socialProviders: appleSignInEnabled()
-    ? {
-        apple: appleProvider()
-      }
-    : {},
+  // Only registered where each is on (lib/features.ts), so a self-hosted
+  // server refuses those sign-ins rather than just hiding the button.
+  socialProviders: {
+    ...(appleSignInEnabled() ? { apple: appleProvider() } : {}),
+    // The Android app sends ID tokens, which need only the client ID. The
+    // secret is for the website's redirect sign-in (pushr cloud only).
+    ...(googleClientId()
+      ? {
+          google: {
+            clientId: googleClientId()!,
+            clientSecret: process.env.GOOGLE_CLIENT_SECRET ?? '',
+            prompt: 'select_account' as const,
+            // pushr shows no profile photos, so it doesn't keep Google's (privacy policy).
+            mapProfileToUser: () => ({ image: undefined })
+          }
+        }
+      : {})
+  },
   hooks: {
     before: createAuthMiddleware(async (endpoint) => {
       if (endpoint.path === '/unlink-account') return await unlinkByProvider(endpoint);
@@ -89,12 +100,14 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => ({
       }
       if (endpoint.path !== '/sign-in/social' && endpoint.path !== '/link-social') return;
       const body = endpoint.body as { provider?: string; idToken?: { nonce?: string } } | undefined;
-      if (body?.provider !== 'apple' || !body.idToken) return;
-      // See lib/appleNonce.ts: an Apple token is only accepted by the server it was made for.
+      const provider = body?.provider;
+      if ((provider !== 'apple' && provider !== 'google') || !body?.idToken) return;
+      // See lib/appleNonce.ts: a token is only accepted by the server it was made for.
       if (!nonceIsForServer(body.idToken.nonce, [process.env.SITE_URL, process.env.CONVEX_SITE_URL])) {
+        const name = provider === 'apple' ? 'Apple' : 'Google';
         throw new APIError('UNAUTHORIZED', {
-          code: 'APPLE_NONCE_MISMATCH',
-          message: 'That Apple sign-in was meant for a different server. Please try again.'
+          code: provider === 'apple' ? 'APPLE_NONCE_MISMATCH' : 'GOOGLE_NONCE_MISMATCH',
+          message: `That ${name} sign-in was meant for a different server. Please try again.`
         });
       }
     }),

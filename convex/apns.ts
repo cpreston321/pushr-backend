@@ -281,24 +281,28 @@ export const dispatch = internalAction({
     await ctx.runMutation(internal.notifyInternal.shadowLiveActivity, { notificationId });
     // Android has no Live Activities: its devices get every step as a
     // data-only push and show it as an ongoing notification. Independent of
-    // APNs, so it runs first and whether or not APNs is set up.
-    const android = await ctx
+    // APNs, so it runs alongside the iOS path, whether or not APNs is set up.
+    const android = ctx
       .runAction(internal.expoPush.deliverLiveUpdate, { notificationId })
       .catch((err: unknown) => {
         console.warn(`[apns] android live update failed: ${err instanceof Error ? err.message : String(err)}`);
         return { attempted: 0, success: 0, failures: [] as string[] };
       });
     // Folded into the counts the iOS path records, so they cover both.
-    const androidTally = android.attempted > 0 ? android : undefined;
+    const androidSent = async () => {
+      const tally = await android;
+      return tally.attempted > 0 ? tally : undefined;
+    };
     // The ordinary banner, for when the activity can't be shown instead.
     // Android devices already have the step, so it's for iOS only.
-    const sendBanner = () =>
+    const sendBanner = async () =>
       ctx.scheduler.runAfter(0, internal.expoPush.deliver, {
         notificationId,
-        ...(androidTally ? { skipAndroid: true } : {})
+        ...((await androidSent()) ? { skipAndroid: true } : {})
       });
     // When the iOS path records nothing, the Android sends still count.
     const recordAndroidOnly = async () => {
+      const androidTally = await androidSent();
       if (!androidTally) return;
       await ctx.runMutation(internal.notifications.recordDelivery, {
         id: notificationId,
@@ -307,140 +311,145 @@ export const dispatch = internalAction({
         failureMessages: androidTally.failures.length > 0 ? androidTally.failures : undefined
       });
     };
-    if (!process.env.APNS_AUTH_KEY) {
-      console.warn('[apns] skipping — APNS_AUTH_KEY not configured; sending a banner instead');
-      await sendBanner();
-      return;
-    }
-    const ctxData: {
-      ownerId: string;
-      sourceAppId: import('./_generated/dataModel').Id<'sourceApps'>;
-      liveActivity?: {
-        action: 'start' | 'update' | 'end';
-        activityId: string;
-        state: ContentState;
-        attributes?: Attributes;
-        staleDate?: number;
-        dismissAfter?: number;
-        relevanceScore?: number;
-      };
-      alert?: { title: string; body: string };
-    } = await ctx.runQuery(internal.apnsHelpers.getDispatchContext, {
-      id: notificationId
-    });
-    const la = ctxData.liveActivity;
-    if (!la) return await recordAndroidOnly();
-
-    if (la.action === 'start') {
-      const tokens: Array<{ deviceId: string; pushToStartToken: string; environment?: ApnsEnvironment }> = await ctx.runQuery(
-        internal.apnsHelpers.getPushToStartTokensForSourceApp,
-        { sourceAppId: ctxData.sourceAppId }
-      );
-      if (tokens.length === 0) {
-        console.warn(
-          `[apns] no push-to-start tokens registered for source app ${ctxData.sourceAppId} — activity cannot start remotely; sending a banner instead`
-        );
+    try {
+      if (!process.env.APNS_AUTH_KEY) {
+        console.warn('[apns] skipping — APNS_AUTH_KEY not configured; sending a banner instead');
         await sendBanner();
         return;
       }
-      const payload = buildStartPayload({
-        attributes: { ...la.attributes, callerId: la.activityId },
+      const ctxData: {
+        ownerId: string;
+        sourceAppId: import('./_generated/dataModel').Id<'sourceApps'>;
+        liveActivity?: {
+          action: 'start' | 'update' | 'end';
+          activityId: string;
+          state: ContentState;
+          attributes?: Attributes;
+          staleDate?: number;
+          dismissAfter?: number;
+          relevanceScore?: number;
+        };
+        alert?: { title: string; body: string };
+      } = await ctx.runQuery(internal.apnsHelpers.getDispatchContext, {
+        id: notificationId
+      });
+      const la = ctxData.liveActivity;
+      if (!la) return await recordAndroidOnly();
+
+      if (la.action === 'start') {
+        const tokens: Array<{ deviceId: string; pushToStartToken: string; environment?: ApnsEnvironment }> = await ctx.runQuery(
+          internal.apnsHelpers.getPushToStartTokensForSourceApp,
+          { sourceAppId: ctxData.sourceAppId }
+        );
+        if (tokens.length === 0) {
+          console.warn(
+            `[apns] no push-to-start tokens registered for source app ${ctxData.sourceAppId} — activity cannot start remotely; sending a banner instead`
+          );
+          await sendBanner();
+          return;
+        }
+        const payload = buildStartPayload({
+          attributes: { ...la.attributes, callerId: la.activityId },
+          state: la.state,
+          staleDate: la.staleDate,
+          relevanceScore: la.relevanceScore,
+          alert: ctxData.alert
+        });
+        console.log(`[apns] start ${la.activityId} → sending to ${tokens.length} device(s)`, {
+          hosts: tokens.map((t) => apnsHost(t.environment)),
+          tokenTails: tokens.map((t) => t.pushToStartToken.slice(-12))
+        });
+        const results = await Promise.all(
+          tokens.map((t) =>
+            sendToApns({
+              deviceToken: t.pushToStartToken,
+              payload,
+              priority: 10,
+              collapseId: la.activityId,
+              environment: t.environment
+            }).then((r) => ({ ...r, deviceId: t.deviceId }))
+          )
+        );
+        for (const r of results) {
+          console.log(
+            `[apns] start result: ok=${r.ok} status=${r.status}${r.reason ? ` reason=${r.reason}` : ''}${r.apnsId ? ` apnsId=${r.apnsId}` : ''}`
+          );
+        }
+        await ctx.runMutation(internal.apnsHelpers.recordStartResults, {
+          notificationId,
+          activityId: la.activityId,
+          results: results.map((r) => ({
+            deviceId: r.deviceId as any,
+            ok: r.ok,
+            status: r.status,
+            reason: r.reason,
+            apnsId: r.apnsId
+          })),
+          android: await androidSent()
+        });
+        if (!results.some((r) => r.ok)) await sendBanner();
+        return;
+      }
+
+      // update | end — use per-activity update token.
+      const activity: {
+        pushUpdateToken?: string;
+        activityId: string;
+        environment?: ApnsEnvironment;
+      } | null = await ctx.runQuery(internal.apnsHelpers.getActivityByOwner, {
+        ownerId: ctxData.ownerId,
+        activityId: la.activityId
+      });
+      console.log(
+        `[apns] ${la.action} ${la.activityId} → row lookup ownerId=${ctxData.ownerId} result=${JSON.stringify(activity)}`
+      );
+      if (!activity) {
+        console.warn(
+          `[apns] ${la.action} ${la.activityId} — no liveActivities row (start push lost? device never confirmed?)`
+        );
+        return await recordAndroidOnly();
+      }
+      if (!activity.pushUpdateToken) {
+        console.warn(
+          `[apns] ${la.action} ${la.activityId} — row exists but no pushUpdateToken yet (device hasn't reported one; is enablePushUpdates running and activityUpdates wired?)`
+        );
+        return await recordAndroidOnly();
+      }
+      const payload = buildUpdatePayload({
         state: la.state,
         staleDate: la.staleDate,
-        relevanceScore: la.relevanceScore,
-        alert: ctxData.alert
+        alert: ctxData.alert,
+        event: la.action,
+        dismissalDate: la.action === 'end' ? endDismissal(la) : undefined
       });
-      console.log(`[apns] start ${la.activityId} → sending to ${tokens.length} device(s)`, {
-        hosts: tokens.map((t) => apnsHost(t.environment)),
-        tokenTails: tokens.map((t) => t.pushToStartToken.slice(-12))
-      });
-      const results = await Promise.all(
-        tokens.map((t) =>
-          sendToApns({
-            deviceToken: t.pushToStartToken,
-            payload,
-            priority: 10,
-            collapseId: la.activityId,
-            environment: t.environment
-          }).then((r) => ({ ...r, deviceId: t.deviceId }))
-        )
+      console.log(
+        `[apns] ${la.action} ${la.activityId} → sending host=${apnsHost(activity.environment)} tokenTail=${activity.pushUpdateToken.slice(-12)} body=${JSON.stringify(payload)}`
       );
-      for (const r of results) {
-        console.log(
-          `[apns] start result: ok=${r.ok} status=${r.status}${r.reason ? ` reason=${r.reason}` : ''}${r.apnsId ? ` apnsId=${r.apnsId}` : ''}`
-        );
-      }
-      await ctx.runMutation(internal.apnsHelpers.recordStartResults, {
+      const result = await sendToApns({
+        deviceToken: activity.pushUpdateToken,
+        payload,
+        priority: 10,
+        collapseId: la.activityId,
+        environment: activity.environment
+      });
+      console.log(
+        `[apns] ${la.action} result: ok=${result.ok} status=${result.status}${result.reason ? ` reason=${result.reason}` : ''}${result.apnsId ? ` apnsId=${result.apnsId}` : ''}`
+      );
+      await ctx.runMutation(internal.apnsHelpers.recordUpdateResult, {
         notificationId,
+        ownerId: ctxData.ownerId,
+        deadToken: activity.pushUpdateToken,
         activityId: la.activityId,
-        results: results.map((r) => ({
-          deviceId: r.deviceId as any,
-          ok: r.ok,
-          status: r.status,
-          reason: r.reason,
-          apnsId: r.apnsId
-        })),
-        android: androidTally
+        ok: result.ok,
+        status: result.status,
+        reason: result.reason,
+        apnsId: result.apnsId,
+        android: await androidSent()
       });
-      if (!results.some((r) => r.ok)) await sendBanner();
-      return;
+    } finally {
+      // Whatever the iOS path did, the Android send finishes before this action does.
+      await android;
     }
-
-    // update | end — use per-activity update token.
-    const activity: {
-      pushUpdateToken?: string;
-      activityId: string;
-      environment?: ApnsEnvironment;
-    } | null = await ctx.runQuery(internal.apnsHelpers.getActivityByOwner, {
-      ownerId: ctxData.ownerId,
-      activityId: la.activityId
-    });
-    console.log(
-      `[apns] ${la.action} ${la.activityId} → row lookup ownerId=${ctxData.ownerId} result=${JSON.stringify(activity)}`
-    );
-    if (!activity) {
-      console.warn(
-        `[apns] ${la.action} ${la.activityId} — no liveActivities row (start push lost? device never confirmed?)`
-      );
-      return await recordAndroidOnly();
-    }
-    if (!activity.pushUpdateToken) {
-      console.warn(
-        `[apns] ${la.action} ${la.activityId} — row exists but no pushUpdateToken yet (device hasn't reported one; is enablePushUpdates running and activityUpdates wired?)`
-      );
-      return await recordAndroidOnly();
-    }
-    const payload = buildUpdatePayload({
-      state: la.state,
-      staleDate: la.staleDate,
-      alert: ctxData.alert,
-      event: la.action,
-      dismissalDate: la.action === 'end' ? endDismissal(la) : undefined
-    });
-    console.log(
-      `[apns] ${la.action} ${la.activityId} → sending host=${apnsHost(activity.environment)} tokenTail=${activity.pushUpdateToken.slice(-12)} body=${JSON.stringify(payload)}`
-    );
-    const result = await sendToApns({
-      deviceToken: activity.pushUpdateToken,
-      payload,
-      priority: 10,
-      collapseId: la.activityId,
-      environment: activity.environment
-    });
-    console.log(
-      `[apns] ${la.action} result: ok=${result.ok} status=${result.status}${result.reason ? ` reason=${result.reason}` : ''}${result.apnsId ? ` apnsId=${result.apnsId}` : ''}`
-    );
-    await ctx.runMutation(internal.apnsHelpers.recordUpdateResult, {
-      notificationId,
-      ownerId: ctxData.ownerId,
-      deadToken: activity.pushUpdateToken,
-      activityId: la.activityId,
-      ok: result.ok,
-      status: result.status,
-      reason: result.reason,
-      apnsId: result.apnsId,
-      android: androidTally
-    });
   }
 });
 

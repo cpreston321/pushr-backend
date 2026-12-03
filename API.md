@@ -18,6 +18,9 @@ deployment's `https://<your-deployment>.convex.site`. Every authenticated endpoi
 | POST   | `/hooks/github`       | GitHub webhook adapter                               | Bearer **or** `?token=`             |
 | POST   | `/hooks/sentry`       | Sentry webhook adapter                               | Bearer **or** `?token=`             |
 | POST   | `/hooks/grafana`      | Grafana webhook adapter                              | Bearer **or** `?token=`             |
+| POST   | `/hooks/stripe`       | Stripe webhook adapter                               | Bearer **or** `?token=`             |
+| POST   | `/hooks/vercel`       | Vercel webhook adapter                               | Bearer **or** `?token=`             |
+| POST   | `/hooks/uptime-kuma`  | Uptime Kuma webhook adapter                          | Bearer **or** `?token=`             |
 | GET, POST | `/heartbeat/<name>` | A job checked in; also `/start` and `/fail`          | `Authorization: Bearer $PUSHR_TOKEN` |
 | DELETE | `/heartbeat/<name>`   | Stop watching a heartbeat                            | `Authorization: Bearer $PUSHR_TOKEN` |
 | PUT, GET, DELETE | `/uptime/<name>` | Create, read or remove an uptime check          | `Authorization: Bearer $PUSHR_TOKEN` |
@@ -824,7 +827,13 @@ flow through the same delivery / quota / ack plumbing.
 POST /hooks/github?token=$PUSHR_TOKEN
 POST /hooks/sentry?token=$PUSHR_TOKEN
 POST /hooks/grafana?token=$PUSHR_TOKEN
+POST /hooks/stripe?token=$PUSHR_TOKEN
+POST /hooks/vercel?token=$PUSHR_TOKEN
+POST /hooks/uptime-kuma?token=$PUSHR_TOKEN
 ```
+
+Stripe, Vercel and Uptime Kuma need a server whose `/healthz` lists
+`hooks-stripe-vercel-kuma`; pushr cloud has them.
 
 Auth: either `Authorization: Bearer $PUSHR_TOKEN` (when the provider lets
 you customize headers) or `?token=$PUSHR_TOKEN` in the query string.
@@ -890,6 +899,54 @@ sets the priority: `info` 5, `warning` 6, `high`/`error` 8,
 `critical`/`emergency` 9; anything else is 6. Grafana doesn't HMAC-sign webhook payloads, so
 the bearer token is the only authenticator — keep the URL private.
 
+#### Stripe
+
+Developers → Webhooks → **Add endpoint** with
+`$PUSHR_URL/hooks/stripe?token=…`, then paste the endpoint's signing secret
+(`whsec_…`) into **API & token → Webhooks → Stripe**. Amounts are formatted
+in the event's currency, and test-mode events say "(test)" and link to
+test data in the Dashboard.
+
+| Event                                                             | Title                   | Priority |
+| ----------------------------------------------------------------- | ----------------------- | -------- |
+| `payment_intent.succeeded`, `charge.succeeded`                    | "Payment received"      | 5 |
+| `checkout.session.completed`                                      | "Checkout completed"    | 5 |
+| `invoice.paid`, `invoice.payment_succeeded`                       | "Invoice paid"          | 5 |
+| `invoice.payment_failed`, `payment_intent.payment_failed`, `charge.failed` | "Payment failed" | 7 |
+| `charge.refunded`                                                 | "Refund issued"         | 5 |
+| `charge.dispute.created`                                          | "New dispute"           | 8 |
+| `customer.subscription.created` / `.deleted` / `.trial_will_end`  | "New subscription" / "Subscription canceled" / "Trial ends soon" | 5 |
+| `payout.paid` / `payout.failed`                                   | "Payout sent" / "Payout failed" | 5 / 8 |
+| Any other event                                                   | its type, e.g. "Customer created" | 4 |
+
+#### Vercel
+
+Team Settings → Webhooks → **Create Webhook** with
+`$PUSHR_URL/hooks/vercel?token=…`, and paste the webhook's secret into
+**API & token → Webhooks → Vercel**. The body is the commit message and
+branch, and the push links to the deployment.
+
+| Event                                       | Title                                  | Priority |
+| ------------------------------------------- | -------------------------------------- | -------- |
+| `deployment.created`                        | "{project}: deploying to {target}"     | 4 |
+| `deployment.succeeded`, `deployment.ready`  | "{project} is live on {target}"        | 5 |
+| `deployment.promoted`                       | "{project} promoted to production"     | 5 |
+| `deployment.error`                          | "{project}: {target} deployment failed" | 8 for production, 6 for previews |
+| `deployment.canceled`                       | "{project}: {target} deployment canceled" | 4 |
+| Any other event                             | "{project}: {type}"                    | 4 |
+
+`{target}` is `production` or `preview`.
+
+#### Uptime Kuma
+
+Settings → Notifications → **Webhook**, Request Body **application/json**,
+URL `$PUSHR_URL/hooks/uptime-kuma?token=…`. A monitor becomes
+"{name} is down" (priority 8, with Kuma's message as the body),
+"{name} is up" (5, with the response time), "is pending" (6) or
+"is in maintenance" (4). The **Test** button arrives as a plain push.
+Uptime Kuma doesn't sign webhooks, so the token is the only authenticator —
+keep the URL private.
+
 #### Signing secrets
 
 A single source app can be wired to multiple providers — each with its own
@@ -900,6 +957,9 @@ signing secret. Configure them independently in **API & token → Webhooks**.
 | GitHub   | `X-Hub-Signature-256`   | `sha256=<hex>` | Required when set      |
 | Sentry   | `Sentry-Hook-Signature` | bare `<hex>`   | Required when set      |
 | Grafana  | —                       | —              | Bearer-only (no signing) |
+| Stripe   | `Stripe-Signature`      | `t=<unix>,v1=<hex>`, HMAC-SHA256 of `<t>.<body>` | Required when set; older than 5 minutes is refused |
+| Vercel   | `x-vercel-signature`    | bare `<hex>`, HMAC-SHA1 | Required when set |
+| Uptime Kuma | —                    | —              | Bearer-only (no signing) |
 
 When a secret is set for a provider that supports signing, every inbound
 delivery to `/hooks/{provider}` must carry a valid signature or pushr
@@ -1069,7 +1129,7 @@ into your project once, then just ask.
 | `pushr-notify` | Setup and secrets, request fields, choosing a priority, replace keys, the SDK, CLI, Python, Go and GitHub Actions, errors and safe retries | "Notify my phone when this build finishes", "Ping me if the nightly backup fails" |
 | `pushr-actions` | Buttons and replies, the callback request, building and securing the endpoint (Hono, Express, Next.js, FastAPI), approval gates | "Let me approve this deploy from my phone", "Add a Retry button to the failure alert" |
 | `pushr-live-activities` | Start, update and end, choosing an icon, always ending on failure, update pacing | "Show this upload's progress on my Lock Screen", "Track the deploy in the Dynamic Island" |
-| `pushr-alerts` | Urgency levels, ack-or-escalate, on-call rotations, critical alerts, quiet hours and mutes, GitHub, Sentry and Grafana webhooks with signing | "Wake me up if prod goes down", "Send failed GitHub workflows to my phone" |
+| `pushr-alerts` | Urgency levels, ack-or-escalate, on-call rotations, critical alerts, quiet hours and mutes, GitHub, Sentry, Grafana, Stripe, Vercel and Uptime Kuma webhooks with signing | "Wake me up if prod goes down", "Send failed GitHub workflows to my phone" |
 | `pushr-heartbeats` | Heartbeats for cron jobs and workers, uptime checks for sites and APIs, status pages, the CLI wrapper, SDK and CI | "Tell me if the nightly backup stops running", "Alert me if the API goes down" |
 | `pushr-types` | Drop-in TypeScript types and a dependency-free client with idempotent retries, Python types, a Zod schema | "Add a typed pushr client without the SDK", "Validate pushr payloads" |
 
