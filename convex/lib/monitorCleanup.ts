@@ -1,19 +1,26 @@
 import type { MutationCtx } from '../_generated/server';
 import type { Id } from '../_generated/dataModel';
+import { internal } from '../_generated/api';
+
+const INCIDENT_BATCH = 200;
 
 /**
  * A monitor's outage history goes with it: incidents can carry error text
  * and a job's failure output, and their updates the owner's words. Bounded by
- * retention to 90 days of outages.
+ * retention to 90 days of outages, which a flapping monitor can still make
+ * more than one transaction should delete, so the rest go in later batches.
  */
 export async function deleteIncidents(ctx: MutationCtx, kind: 'heartbeat' | 'uptime', id: string): Promise<void> {
   const rows = await ctx.db
     .query('monitorIncidents')
     .withIndex('by_monitor_and_startedAt', (q) => q.eq('monitorKind', kind).eq('monitorId', id))
-    .take(500);
+    .take(INCIDENT_BATCH);
   for (const r of rows) {
     await deleteIncidentUpdates(ctx, r._id);
     await ctx.db.delete(r._id);
+  }
+  if (rows.length === INCIDENT_BATCH) {
+    await ctx.scheduler.runAfter(0, internal.incidents.sweepMonitorIncidents, { kind, id });
   }
 }
 

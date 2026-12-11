@@ -77,7 +77,7 @@ Rules that shape the implementation:
 - **Requests are unsigned.** Authenticate with a secret in the URL
   (`?key=…`, compared in constant time) or a path segment you can verify.
 - Make the handler idempotent: key on `notificationId` + `actionId`.
-- Members of a shared app can trigger callbacks and replies, unless the owner turned that off for a viewer; links always open.
+- Members of a shared sender can trigger callbacks and replies, unless the owner turned that off for a viewer; links always open.
 
 ## Implementations
 

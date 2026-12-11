@@ -7,7 +7,7 @@ description: Send push notifications to the user's phone (iPhone or Android) wit
 
 pushr turns one HTTP request into a push notification on the user's iPhone or
 Android phone.
-Everything goes through `POST $PUSHR_URL/notify` with a source-app bearer
+Everything goes through `POST $PUSHR_URL/notify` with a sender bearer
 token. Full reference: https://pushr.sh/llms-full.txt
 
 ## 1. Setup: URL and token
@@ -17,11 +17,11 @@ Two values, always from the environment, never hard-coded or committed:
 | Variable      | What it is                                                                 |
 | ------------- | -------------------------------------------------------------------------- |
 | `PUSHR_URL`   | The server's site URL. pushr cloud: shown in the app's **API & token** sheet. Self-hosted: `https://<deployment>.convex.site`. |
-| `PUSHR_TOKEN` | A source-app token, `pshr_…`, created in the app's **Apps** tab. Shown once. |
+| `PUSHR_TOKEN` | A sender token, `pshr_…`, created in the app's **Senders** tab (Apps before version 1.2). Shown once. |
 
-Each source app is one sender (a CI, a service, a script). Use one token per
+A sender is anything that sends pushes (a CI, a service, a script). Use one token per
 sender so the user can mute or revoke it alone. If the user hasn't got a
-token yet, tell them: open pushr → Apps → + → name it → copy the token.
+token yet, tell them: open pushr → Senders (Apps before version 1.2) → + → name it → copy the token.
 
 When adding pushr to a project: read these from env (`.env`, CI secrets,
 your platform's secret store), add them to `.env.example` without values,
@@ -46,7 +46,7 @@ Required: `title` and `body` (`message` is accepted as an alias for `body`).
 | `data`       | object                | Arbitrary JSON passed to the app. |
 | `deliverAt`  | number, ms since epoch | Send later. Must be a number (an ISO string is ignored and it sends now) and ≥ now − 60 s. |
 | `replaceKey` | string, max 128       | A newer push with the same key replaces this one on the phone and in the feed. See below. |
-| `critical`   | boolean               | Ring through mute where the app's owner allows critical alerts: use the `pushr-alerts` skill. |
+| `critical`   | boolean               | Ring through mute where the sender's owner allows critical alerts: use the `pushr-alerts` skill. |
 | `actions`    | array, max 4          | Buttons and replies: use the `pushr-actions` skill. |
 | `ack`        | `{ timeoutSec, maxAttempts }` | Re-push until acknowledged: use the `pushr-alerts` skill. |
 | `liveActivity` | object              | Lock Screen / Dynamic Island progress: use the `pushr-live-activities` skill. |
@@ -68,7 +68,7 @@ the user picked for it; the priority only decides how urgently Google
 delivers it. Quiet hours and silent priorities use a silent channel.
 
 Don't default everything to high: it trains the user to ignore it. During a
-source app's quiet hours, pushes arrive passively unless they need an ack.
+sender's quiet hours, pushes arrive passively unless they need an ack.
 
 ## 4. Pick the client
 
@@ -170,7 +170,7 @@ concatenation: titles with quotes or newlines would break the body.
   send every push with the same `replaceKey`, e.g. `"disk-db-1"`. Each one
   replaces the last, so the Lock Screen shows only the current state and the
   feed keeps the earlier ones as a timeline. (On Android the feed collapses
-  them the same way; earlier banners stay in the notification shade.) Keys are per source app. For
+  them the same way; earlier banners stay in the notification shade.) Keys are per sender. For
   second-by-second progress, use a Live Activity instead.
 - To know when a cron job or worker *stops* running, don't build it from
   `/notify`: use a heartbeat (the `pushr-heartbeats` skill).
@@ -183,14 +183,14 @@ concatenation: titles with quotes or newlines would break the body.
 | `200` + `Idempotent-Replay: true` | A retry with a key already used | Done; nothing was sent twice. |
 | `400` | Bad request (`error` says why) | Fix the payload; don't retry. |
 | `401` | Missing, invalid or revoked token | Check `PUSHR_TOKEN`; don't retry. |
-| `403` | App disabled, or `code: "APP_PAUSED"` (cloud: Free plan over its app limit) | Tell the user; don't retry. |
+| `403` | Sender disabled, or `code: "APP_PAUSED"` (cloud: Free plan over its sender limit) | Tell the user; don't retry. |
 | `409` `IDEMPOTENCY_KEY_REUSED` | Same key, different body | A bug in the sender; use a new key per distinct message. |
-| `429` `RATE_LIMITED` | Over 120 pushes a minute from this source app | Wait the `Retry-After` seconds, then retry. |
+| `429` `RATE_LIMITED` | Over 120 pushes a minute from this sender | Wait the `Retry-After` seconds, then retry. |
 | `429` `QUOTA_EXCEEDED` | Monthly quota reached (pushr cloud) | Stop and tell the user; don't retry until next month. |
 | `5xx`, network error | Transient | Retry with backoff, with an `Idempotency-Key`. |
 
 To retry without ever sending twice, send the same `Idempotency-Key` header
-(≤ 255 chars, e.g. a job id) on every attempt. Keys are per source app and
+(≤ 255 chars, e.g. a job id) on every attempt. Keys are per sender and
 remembered for at least 24 hours; replays don't count toward the quota.
 
 ```ts
@@ -230,7 +230,7 @@ pushr failure is logged, not thrown, unless the user asked otherwise.
 
 ## 7. Limits (pushr cloud)
 
-Free: 1,000 pushes a month and 1 source app. Pro: 10,000 a month and
-unlimited apps. Self-hosted servers have no plans or push quota (just 50
-uptime checks per account, 50 heartbeats per app, 90 days of history). Check the server with
+Free: 1,000 pushes a month and 1 sender. Pro: 10,000 a month and
+unlimited senders. Self-hosted servers have no plans or push quota (just 50
+uptime checks per account, 50 heartbeats per sender, 90 days of history). Check the server with
 `GET $PUSHR_URL/healthz` → `{ "ok": true, "version": …, "selfHosted": … }`.

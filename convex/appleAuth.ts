@@ -5,6 +5,7 @@ import { createPrivateKey, createSign } from 'node:crypto';
 import { action } from './_generated/server';
 import { components } from './_generated/api';
 import { requireAuth } from './lib/auth';
+import { requireWithinLimit } from './lib/limits';
 
 /**
  * Sign in with Apple token revocation, which App Review requires when an
@@ -24,6 +25,7 @@ export const revokeForDeletion = action({
       console.warn('[apple] APPLE_TEAM_ID / APPLE_KEY_ID / APPLE_PRIVATE_KEY not set; skipped token revocation');
       return { status: 'unconfigured' as const };
     }
+    await requireWithinLimit(ctx, 'revokeApple', userId);
     const clientId = bundleId();
 
     const tokenRes = await fetch('https://appleid.apple.com/auth/token', {

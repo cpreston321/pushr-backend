@@ -68,7 +68,8 @@ export async function sendNotification(
       deliverAt: args.deliverAt,
       schedule: true
     })
-  );
+  )
+    ;
   if (replayed) return { notificationId, scheduledFor: scheduledFor ?? null, replayed: true };
   return { notificationId, scheduledFor: args.deliverAt ?? null, replayed: false };
 }

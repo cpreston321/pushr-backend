@@ -1,12 +1,12 @@
 /**
  * Webhook adapter contract.
  *
- * Each adapter takes a parsed JSON payload plus the raw request headers
+ * Each adapter takes a parsed payload plus the raw request headers and query
  * and returns a normalized notification, or `null` to silently drop the
  * event (e.g. GitHub's "ping" event on webhook creation).
  *
  * Adapters must not make network calls or touch the database — they are
- * pure functions over (payload, headers). The HTTP dispatcher handles
+ * pure functions over what was sent. The HTTP dispatcher handles
  * token auth, HMAC verification, ingestion and delivery.
  */
 
@@ -29,4 +29,4 @@ export type NormalizedNotification = {
 
 export type AdapterResult = NormalizedNotification | null;
 
-export type Adapter = (payload: unknown, headers: Headers) => AdapterResult;
+export type Adapter = (payload: unknown, headers: Headers, query?: URLSearchParams) => AdapterResult;

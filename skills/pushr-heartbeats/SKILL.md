@@ -34,7 +34,7 @@ All take `Authorization: Bearer $PUSHR_TOKEN`.
 | `POST /heartbeat/<name>/fail` | The job failed. Alerts at once; a text body (≤ 500 chars) becomes the alert text. |
 | `DELETE /heartbeat/<name>` | Stop watching it. |
 
-- `<name>`: up to 64 letters, digits, `.`, `-`, `_`, unique per source app.
+- `<name>`: up to 64 letters, digits, `.`, `-`, `_`, unique per sender.
   Name it after the job: `nightly-backup`, `invoice-sync`.
 - `?every=`: how often the job runs, from `1m` to `30d` (`90s`, `15m`,
   `1h`, `1d`, or plain seconds). **Required on the first ping**, which
@@ -47,7 +47,7 @@ All take `Authorization: Bearer $PUSHR_TOKEN`.
   Errors: `400` bad name/interval or `code: "EVERY_REQUIRED"`, `401` bad
   token, `403 code: "PRO_REQUIRED"` (pushr cloud Free: 3 heartbeats per
   account; Pro: 100), `409 code: "HEARTBEAT_LIMIT"` (Pro's 100, or 50 on one
-  app).
+  sender).
 
 ### Pick the integration
 
@@ -159,7 +159,7 @@ workflows a generous `grace`.
 
 One alert per outage, and at most 3 down alerts an hour for a flapping job; recovery replaces the alert (replace key
 `heartbeat:<name>`) and the feed keeps the history. Alerts follow the source
-app's mutes and quiet hours and don't count toward the monthly quota; pings
+sender's mutes and quiet hours and don't count toward the monthly quota; pings
 never count. Lateness is checked every minute. In the app's **Monitors** tab the
 user can see every heartbeat, and pause one during maintenance; pings are
 recorded while paused, and only Resume in the app ends the pause.
@@ -208,7 +208,7 @@ error text. The data is public JSON at `GET $PUSHR_URL/status-page/<slug>`
 
 Outages that overlap across a page's monitors show as one incident, with a
 timeline of what the checks saw. During an outage the user (or anyone who can
-edit the app) can post updates for visitors from the dashboard or the app:
+edit the sender) can post updates for visitors from the dashboard or the app:
 a title, then **Investigating → Identified → Monitoring → Resolved**, each with
 a short message. If you're connected over MCP, the `incident_update` tool posts
 one to a monitor's current or latest incident (`monitor`, `status`, `message`,

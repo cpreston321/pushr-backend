@@ -41,7 +41,7 @@ sending pushes yourself: see the `pushr-heartbeats` skill.
 
 - `timeoutSec` (10–86400): seconds between re-pushes.
 - `maxAttempts` (integer 1–20): re-pushes **after** the first send. `5` means up to 6 pushes.
-- Re-pushes are time-sensitive and ignore quiet hours. A **muted** source app stays silent.
+- Re-pushes are time-sensitive and ignore quiet hours. A **muted** sender stays silent.
 - Tapping the notification, or opening its `url`, acknowledges it and stops the loop.
 - Unacknowledged pushes sit at the top of the pushr feed with an "ack needed" badge.
 - With `deliverAt`, the ack timer starts from the delivery time.
@@ -53,29 +53,29 @@ for paging), and `maxAttempts` so the total window matches your escalation
 policy (e.g. 120 s × 5 ≈ 10 minutes). After the last attempt pushr stops;
 if you need a second person, escalate from your own system.
 
-## On-call escalation (set by the app's owner)
+## On-call escalation (set by the sender's owner)
 
-If the source app is shared, its owner can set an on-call rotation in the
-app (source app → **On-call**, Pro on pushr cloud). Then an urgent push (one
+If the sender is shared, its owner can set an on-call rotation in the
+app (sender → **On-call**, Pro on pushr cloud). Then an urgent push (one
 with `ack`, or priority 7+) reaches the first person on call only, and one
 more person each unacknowledged round, instead of everyone at once.
 
-- Rounds wait `ack.timeoutSec`, or the app's **Escalate after** (1–60 min)
+- Rounds wait `ack.timeoutSec`, or the sender's **Escalate after** (1–60 min)
   when the push has no `ack`; pushr extends the ack loop to reach everyone.
 - Acknowledging on any phone stops it; weekly rotation moves who's first.
 - The request doesn't change: send `ack` and `priority: "high"` as usual and
-  let the app's settings decide who gets paged. Don't build your own
+  let the sender's settings decide who gets paged. Don't build your own
   rotation in the sender.
 
-## Critical alerts (allowed by the app's owner)
+## Critical alerts (allowed by the sender's owner)
 
 `"critical": true` asks for an iOS critical alert, which plays its sound even
-on mute and in Do Not Disturb. It only takes effect where the source app's
+on mute and in Do Not Disturb. It only takes effect where the sender's
 owner set **Critical alerts** to *Marked critical* (or *All urgent*, which
 also covers every `ack`/priority 7+ push) and the phone granted permission;
 otherwise it's an ordinary push. Reserve it for things that justify waking
 someone through silent: safety, data loss, a production outage. Critical
-alerts ignore quiet hours; a muted app stays silent. iOS rings through mute
+alerts ignore quiet hours; a muted sender stays silent. iOS rings through mute
 only once Apple has approved pushr's entitlement; until then they arrive as
 time-sensitive. On Android they use pushr's "Critical alerts" channel, which
 sounds as an alarm and rings through Do Not Disturb once the user lets that
@@ -87,9 +87,9 @@ channel override it.
 
 ## Quiet hours and mutes (set by the user in the app)
 
-- **Quiet hours** (per source app, Pro on pushr cloud): pushes arrive
+- **Quiet hours** (per sender, Pro on pushr cloud): pushes arrive
   passively during the window, except ones with `ack`.
-- **Mute** (per source app): nothing alerts, ack included; pushes still land in the feed.
+- **Mute** (per sender): nothing alerts, ack included; pushes still land in the feed.
 
 These are the user's controls; senders don't override them. If the user
 wants night-time silence except emergencies, tell them to set quiet hours
@@ -97,7 +97,7 @@ and send emergencies with `ack`.
 
 ## Webhook adapters (no code)
 
-Point a provider's webhook at pushr. Auth is the source-app token, as a
+Point a provider's webhook at pushr. Auth is the sender token, as a
 header or in the URL:
 
 ```
@@ -107,6 +107,7 @@ $PUSHR_URL/hooks/grafana?token=$PUSHR_TOKEN
 $PUSHR_URL/hooks/stripe?token=$PUSHR_TOKEN
 $PUSHR_URL/hooks/vercel?token=$PUSHR_TOKEN
 $PUSHR_URL/hooks/uptime-kuma?token=$PUSHR_TOKEN
+$PUSHR_URL/hooks/custom?token=$PUSHR_TOKEN
 ```
 
 Prefer `Authorization: Bearer $PUSHR_TOKEN` where the provider allows custom
@@ -167,13 +168,21 @@ above. "{name} is down" 8 with Kuma's message; "is up" 5 with the response
 time; "is pending" 6; "is in maintenance" 4. Not signed, so the token is the
 only authentication.
 
+### Anything else
+
+`/hooks/custom` takes JSON, a form or plain text with a `title` and a `body`
+(or `subject`, `message`, `text`, `content`). If the service's payload can't be
+changed, put URL-encoded words in the address, with fields filled in:
+`&title=Order {{name}}&body=From {{customer.name}}`. The server's `/healthz`
+must list `customHook`.
+
 ### Signing secrets
 
 GitHub (`X-Hub-Signature-256`, `sha256=<hex>`), Sentry
 (`Sentry-Hook-Signature`, hex), Stripe (`Stripe-Signature`,
 `t=<unix>,v1=<hex>`, refused after 5 minutes) and Vercel
 (`x-vercel-signature`, HMAC-SHA1 hex) can sign deliveries. Set the same secret in
-the provider and in pushr (source app → **API & token** → **Webhook
+the provider and in pushr (sender → **API & token** → **Webhook
 integrations**); unsigned or mismatched deliveries then get
 `401 { "error": "Invalid signature" }`.
 

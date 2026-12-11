@@ -2,8 +2,11 @@ import { v } from 'convex/values';
 import { internalQuery, type QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { listAccessibleSourceApps, memberCanAct, pushRecipients } from './lib/sharing';
+import { mutedPeople } from './lib/mutes';
 import { soundFor } from './userPrefs';
 import { UNREAD_CAP, countUnreadEntries } from './lib/unread';
+import { senderLogoUrl } from './lib/pushrSender';
+import { initialsAvatarUrl } from './lib/initialsAvatar';
 
 // Queries used by the expoPush.ts actions, which can't read the database themselves.
 
@@ -50,8 +53,7 @@ export const getSourceAppLogoUrl = internalQuery({
   args: { id: v.id('sourceApps') },
   handler: async (ctx, args) => {
     const app = await ctx.db.get(args.id);
-    if (!app?.logoStorageId) return null;
-    return await ctx.storage.getUrl(app.logoStorageId);
+    return app ? await senderLogoUrl(ctx, app) : null;
   }
 });
 
@@ -64,7 +66,7 @@ export const getSourceAppInfo = internalQuery({
 });
 
 async function sourceAppInfo(ctx: QueryCtx, app: Doc<'sourceApps'>) {
-  const logoUrl = app.logoStorageId ? await ctx.storage.getUrl(app.logoStorageId) : null;
+  const logoUrl = (await senderLogoUrl(ctx, app)) ?? initialsAvatarUrl(app);
   let criticalAlerts = app.criticalAlerts ?? 'off';
   return {
     name: app.name,
@@ -115,8 +117,13 @@ export const activeDevicesForSourceApp = internalQuery({
 
 type PushDevice = { _id: Id<'devices'>; expoPushToken: string; ownerId: string; platform: Doc<'devices'>['platform'] };
 
-async function devicesForApp(ctx: QueryCtx, app: Doc<'sourceApps'>, onlyUserIds: string[] | undefined): Promise<PushDevice[]> {
-  const recipients = await pushRecipients(ctx, app);
+async function devicesForApp(
+  ctx: QueryCtx,
+  app: Doc<'sourceApps'>,
+  onlyUserIds: string[] | undefined,
+  muted: ReadonlySet<string> = new Set()
+): Promise<PushDevice[]> {
+  const recipients = (await pushRecipients(ctx, app)).filter((id) => !muted.has(id));
   const chosen = onlyUserIds ? recipients.filter((id) => onlyUserIds.includes(id)) : [];
   const userIds = chosen.length > 0 ? chosen : recipients;
   const out: PushDevice[] = [];
@@ -146,7 +153,11 @@ export const deliveryContext = internalQuery({
     const app = await ctx.db.get(notif.sourceAppId);
     if (app?.mutedUntil && Date.now() < app.mutedUntil) return { kind: 'muted' as const, notif };
     const esc = notif.escalation;
-    const devices = app ? await devicesForApp(ctx, app, esc ? esc.order.slice(0, esc.level + 1) : undefined) : [];
+    const muted = app ? await mutedPeople(ctx, app._id, Date.now()) : new Set<string>();
+    // Someone on call who muted the app is passed over, so an urgent push
+    // starts with the next person rather than waiting out their round.
+    const onCall = esc?.order.filter((id) => !muted.has(id)).slice(0, esc.level + 1);
+    const devices = app ? await devicesForApp(ctx, app, onCall, muted) : [];
     if (devices.length === 0) return { kind: 'none' as const, notif };
     const owners = [...new Set(devices.map((d) => d.ownerId))];
     const members = app

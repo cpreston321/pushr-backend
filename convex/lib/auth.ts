@@ -2,6 +2,7 @@ import { ConvexError } from 'convex/values';
 import type { QueryCtx, MutationCtx, ActionCtx } from '../_generated/server';
 import type { Id } from '../_generated/dataModel';
 import { components } from '../_generated/api';
+import { SELF_HOSTED } from './deployment';
 
 /**
  * Return the Better Auth user subject (stable user id) or null.
@@ -50,7 +51,7 @@ export type { Id };
  * 30-day lifetime.
  */
 export async function isEmailVerified(
-  ctx: Pick<QueryCtx | MutationCtx, 'runQuery'>,
+  ctx: Pick<QueryCtx, 'runQuery'> | Pick<ActionCtx, 'runQuery'>,
   userId: string
 ): Promise<boolean> {
   const user = await ctx.runQuery(components.betterAuth.adapter.findOne, {
@@ -58,4 +59,20 @@ export async function isEmailVerified(
     where: [{ field: '_id', value: userId }]
   });
   return user?.emailVerified === true;
+}
+
+/**
+ * Refuses until the account's email is confirmed, for what reaches other
+ * people or other servers: anyone can make accounts with made-up addresses.
+ * Self-hosted servers choose who joins, and often can't send the email.
+ */
+export async function requireVerifiedEmail(
+  ctx: Pick<QueryCtx, 'runQuery'> | Pick<ActionCtx, 'runQuery'>,
+  userId: string
+): Promise<void> {
+  if (SELF_HOSTED || (await isEmailVerified(ctx, userId))) return;
+  throw new ConvexError({
+    code: 'EMAIL_UNVERIFIED',
+    message: 'Confirm your email first. Settings can send you the link again.'
+  });
 }

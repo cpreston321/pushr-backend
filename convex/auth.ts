@@ -3,7 +3,9 @@ import { convex, crossDomain } from '@convex-dev/better-auth/plugins';
 import type { GenericCtx } from '@convex-dev/better-auth/utils';
 import { betterAuth, type BetterAuthOptions, type BetterAuthPlugin } from 'better-auth';
 import { APIError, createAuthMiddleware, getSessionFromCtx } from 'better-auth/api';
+import { decodeJwt } from 'jose';
 import { nonceIsForServer } from './lib/appleNonce';
+import { googlePhotoUrl } from './lib/googlePhoto';
 import { components, internal } from './_generated/api';
 import type { DataModel } from './_generated/dataModel';
 import authConfig from './auth.config';
@@ -44,7 +46,8 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => ({
   emailAndPassword: {
     enabled: true,
     // Verification is soft: unverified accounts can sign in, and only the
-    // actions that trust the address (claiming invites, admin Pro) require it.
+    // actions that trust the address (claiming invites, admin Pro) or reach
+    // other people and servers (inviting, uptime checks) require it.
     requireEmailVerification: false,
     resetPasswordTokenExpiresIn: 60 * 60,
     sendResetPassword: async ({ user, url }) => {
@@ -71,7 +74,7 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => ({
   // server refuses those sign-ins rather than just hiding the button.
   socialProviders: {
     ...(appleSignInEnabled() ? { apple: appleProvider() } : {}),
-    // The Android app sends ID tokens, which need only the client ID. The
+    // The app sends ID tokens, which need only the client ID. The
     // secret is for the website's redirect sign-in (pushr cloud only).
     ...(googleClientId()
       ? {
@@ -79,8 +82,8 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => ({
             clientId: googleClientId()!,
             clientSecret: process.env.GOOGLE_CLIENT_SECRET ?? '',
             prompt: 'select_account' as const,
-            // pushr shows no profile photos, so it doesn't keep Google's (privacy policy).
-            mapProfileToUser: () => ({ image: undefined })
+            // For a new account; existing ones get it from the account hooks below.
+            mapProfileToUser: (profile: { picture?: string }) => ({ image: googlePhotoUrl(profile.picture) ?? undefined })
           }
         }
       : {})
@@ -88,6 +91,11 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => ({
   hooks: {
     before: createAuthMiddleware(async (endpoint) => {
       if (endpoint.path === '/unlink-account') return await unlinkByProvider(endpoint);
+      // Photos are set through profilePhoto.ts, never as an address the client names.
+      if (endpoint.path === '/update-user' || endpoint.path === '/sign-up/email') {
+        if ((endpoint.body as { image?: unknown } | undefined)?.image === undefined) return;
+        throw new APIError('BAD_REQUEST', { code: 'IMAGE_NOT_ALLOWED', message: 'Change your photo in Settings instead.' });
+      }
       if (endpoint.path === '/sign-in/email') {
         const email = (endpoint.body as { email?: unknown } | undefined)?.email;
         if (typeof email === 'string' && 'runQuery' in ctx && (await ctx.runQuery(internal.signInThrottle.isLocked, { email }))) {
@@ -186,6 +194,15 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => ({
               message: 'This Apple ID already signs in to a different pushr account.'
             });
           }
+        },
+        after: async (account) => await takeGooglePhoto(ctx, account)
+      },
+      // Signing in again stores the new token.
+      update: { after: async (account) => await takeGooglePhoto(ctx, account) },
+      delete: {
+        after: async (account) => {
+          if (account.providerId !== 'google' || !('runMutation' in ctx)) return;
+          await ctx.runMutation(internal.profilePhoto.dropGooglePhoto, { userId: account.userId });
         }
       }
     }
@@ -270,6 +287,16 @@ async function keepAppSessionLong(endpoint: HookCtx): Promise<void> {
     ...cookie.attributes,
     maxAge: Math.floor((expiresAt - Date.now()) / 1000)
   });
+}
+
+/** The token is one Better Auth has already verified, or got from Google itself. */
+async function takeGooglePhoto(
+  ctx: GenericCtx<DataModel>,
+  account: { providerId: string; userId: string; idToken?: string | null }
+): Promise<void> {
+  if (account.providerId !== 'google' || !account.idToken || !('runMutation' in ctx)) return;
+  const url = googlePhotoUrl(decodeJwt(account.idToken).picture);
+  if (url) await ctx.runMutation(internal.profilePhoto.applyGooglePhoto, { userId: account.userId, url });
 }
 
 /**

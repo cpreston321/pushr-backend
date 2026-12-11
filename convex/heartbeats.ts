@@ -1,5 +1,5 @@
 import { v, ConvexError } from 'convex/values';
-import { internalMutation, mutation, query, type MutationCtx } from './_generated/server';
+import { internalMutation, mutation, query, type MutationCtx, type QueryCtx } from './_generated/server';
 import { internal } from './_generated/api';
 import type { Doc } from './_generated/dataModel';
 import { appForToken } from './lib/appToken';
@@ -165,6 +165,34 @@ export const remove = internalMutation({
   }
 });
 
+/**
+ * After a downgrade an owner can have more heartbeats than the plan includes.
+ * Nothing is deleted: the oldest within the allowance keep alerting, and the
+ * rest still take pings but stay quiet until an upgrade.
+ */
+export async function heartbeatAllowance(ctx: QueryCtx | MutationCtx, ownerId: string): Promise<Set<string>> {
+  const held = new Set<string>();
+  let limit = Number.POSITIVE_INFINITY;
+  if (!Number.isFinite(limit)) return held;
+  const apps = await ctx.db
+    .query('sourceApps')
+    .withIndex('by_owner', (q) => q.eq('ownerId', ownerId))
+    .collect();
+  const rows: Doc<'heartbeats'>[] = [];
+  for (const a of apps) {
+    if (a.revokedAt) continue;
+    rows.push(
+      ...(await ctx.db
+        .query('heartbeats')
+        .withIndex('by_sourceApp_and_name', (q) => q.eq('sourceAppId', a._id))
+        .take(PER_APP_LIMIT))
+    );
+  }
+  rows.sort((a, b) => a.createdAt - b.createdAt);
+  for (const hb of rows.slice(limit)) held.add(hb._id);
+  return held;
+}
+
 /** Minute cron: mark every heartbeat whose window has closed as down, and alert. */
 export const checkDue = internalMutation({
   args: {},
@@ -213,7 +241,7 @@ async function createHeartbeat(
   if (count >= PER_APP_LIMIT) {
     throw new ConvexError({
       code: 'HEARTBEAT_LIMIT',
-      message: `A source app can have at most ${PER_APP_LIMIT} heartbeats. Delete one first.`
+      message: `A sender can have at most ${PER_APP_LIMIT} heartbeats. Delete one first.`
     });
   }
   const graceSec = graceArg ?? defaultGraceSec(everySec);
@@ -260,7 +288,8 @@ export const listMine = query({
   handler: async (ctx) => {
     const userId = await requireAuth(ctx);
     const accessible = await listAccessibleSourceApps(ctx, userId);
-    const out: Array<Doc<'heartbeats'> & { sourceAppName: string; canEdit: boolean; outages: { startedAt: number; endedAt: number | null }[] }> = [];
+    const out: Array<Doc<'heartbeats'> & { sourceAppName: string; canEdit: boolean; onHold: boolean; outages: { startedAt: number; endedAt: number | null }[] }> = [];
+    const held = new Map<string, Promise<Set<string>>>();
     for (const { app, role } of accessible) {
       const rows = await ctx.db
         .query('heartbeats')
@@ -268,7 +297,18 @@ export const listMine = query({
         .take(PER_APP_LIMIT);
       const locked = rows.length ? await appLocked(ctx, app._id) : false;
       for (const hb of rows) {
-        out.push({ ...hb, sourceAppName: app.name, canEdit: role !== 'viewer' && !locked, outages: await recentOutages(ctx, 'heartbeat', hb._id) });
+        let ownerHeld = held.get(app.ownerId);
+        if (!ownerHeld) held.set(app.ownerId, (ownerHeld = heartbeatAllowance(ctx, app.ownerId)));
+        const onHold = (await ownerHeld).has(hb._id);
+        out.push({
+          ...hb,
+          // App 1.1 and older don't read `onHold` here, and would show a heartbeat that can't alert as up.
+          status: onHold ? 'paused' : hb.status,
+          sourceAppName: app.name,
+          canEdit: role !== 'viewer' && !locked,
+          onHold,
+          outages: await recentOutages(ctx, 'heartbeat', hb._id)
+        });
       }
     }
     return out;
@@ -330,6 +370,11 @@ async function alert(
   downSince?: number,
   expectedAt?: number
 ): Promise<void> {
+  // Held: no pushes, but an outage that began before the hold still ends.
+  if ((await heartbeatAllowance(ctx, app.ownerId)).has(hb._id)) {
+    if (kind === 'recovered') await closeIncident(ctx, ref(hb));
+    return;
+  }
   const now = Date.now();
   if (kind === 'recovered') await closeIncident(ctx, ref(hb));
   else {

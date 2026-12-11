@@ -3,10 +3,12 @@
 import { v } from 'convex/values';
 import { internalAction } from './_generated/server';
 import { internal } from './_generated/api';
+import type { Id } from './_generated/dataModel';
 import jpeg from 'jpeg-js';
-import { decode as decodePng } from 'fast-png';
+import { decode as decodePng, encode as encodePng } from 'fast-png';
 import { dominantColor, samplePixels } from './lib/dominantColor';
 import { logoShape, type LogoShape } from './lib/logoShape';
+import { frameLogo } from './lib/logoFrame';
 
 /**
  * Derive a source app's identity color from its uploaded logo.
@@ -31,13 +33,20 @@ export const extract = internalAction({
   handler: async (ctx, args) => {
     let color: string | null = null;
     let shape: LogoShape | null = null;
+    let framedStorageId: Id<'_storage'> | undefined;
     try {
       const blob = await ctx.storage.get(args.storageId);
       if (!blob) return null;
       const decoded = decode(new Uint8Array(await blob.arrayBuffer()));
       if (decoded) {
         color = dominantColor(samplePixels(decoded.data, decoded.width, decoded.height));
-        shape = logoShape(decoded.data, decoded.width, decoded.height);
+        const framed = frameLogo(decoded);
+        const shown = framed ?? decoded;
+        shape = logoShape(shown.data, shown.width, shown.height);
+        if (framed) {
+          const png = encodePng({ width: framed.width, height: framed.height, data: framed.data as Uint8Array, channels: 4, depth: 8 });
+          framedStorageId = await ctx.storage.store(new Blob([new Uint8Array(png)], { type: 'image/png' }));
+        }
       }
     } catch (err) {
       // Swallow: a logo we can't read is a cosmetic loss, not an upload failure.
@@ -52,7 +61,8 @@ export const extract = internalAction({
       id: args.id,
       storageId: args.storageId,
       color,
-      shape
+      shape,
+      framedStorageId
     });
     return null;
   }

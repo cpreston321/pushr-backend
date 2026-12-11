@@ -108,7 +108,7 @@ async function recordUpdateToken(
       .first();
     if (!anyApp) {
       throw new ConvexError(
-        'No source app found for owner — create one before starting activities'
+        'No sender found for owner — create one before starting activities'
       );
     }
     await ctx.db.insert('liveActivities', {

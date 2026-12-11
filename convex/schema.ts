@@ -8,6 +8,28 @@ import { v } from 'convex/values';
  * them by their BA subject id (string) via `ownerId`. Everything in pushr is
  * per-user: your devices, your source apps, your notification feed.
  */
+export const appLayoutFields = {
+  sort: v.union(v.literal('newest'), v.literal('recent'), v.literal('name'), v.literal('manual')),
+  groups: v.array(
+    v.object({
+      id: v.string(),
+      name: v.string(),
+      appIds: v.array(v.id('sourceApps')),
+      collapsed: v.optional(v.boolean()),
+      icon: v.optional(v.string())
+    })
+  ),
+  rest: v.array(v.id('sourceApps'))
+};
+
+export const clearReadChoice = v.union(
+  v.literal('smart'),
+  v.literal(1),
+  v.literal(3),
+  v.literal(7),
+  v.literal(30)
+);
+
 export default defineSchema({
   /**
    * A source app is a project/service that can POST notifications into pushr
@@ -84,6 +106,22 @@ export default defineSchema({
     .index('by_tokenHash', ['tokenHash'])
     .index('by_invite', ['inviteId']),
 
+  /** What a sender's latest requests came to, for its owner to see why a push didn't arrive. See requestLog.ts. */
+  requestLog: defineTable({
+    sourceAppId: v.id('sourceApps'),
+    at: v.number(),
+    source: v.string(),
+    status: v.number(),
+    outcome: v.union(v.literal('delivered'), v.literal('ignored'), v.literal('limited'), v.literal('rejected')),
+    error: v.optional(v.string()),
+    hint: v.optional(v.string()),
+    contentType: v.optional(v.string()),
+    userAgent: v.optional(v.string()),
+    query: v.optional(v.string()),
+    body: v.optional(v.string()),
+    notificationId: v.optional(v.string())
+  }).index('by_sourceApp_and_at', ['sourceAppId', 'at']),
+
   sourceApps: defineTable({
     ownerId: v.string(), // BA user subject
     name: v.string(),
@@ -101,6 +139,14 @@ export default defineSchema({
     enabled: v.boolean(),
     createdAt: v.number(),
     lastUsedAt: v.optional(v.number()),
+    // pushr's own sender (lib/pushrSender): made by the backend for its own
+    // notices, locked to clients, and never counted against a plan.
+    system: v.optional(v.boolean()),
+    // Its longest recent silence, fading over a month, and how many times
+    // lastUsedAt has moved (lib/lastUsed): what quietSenders.ts compares a
+    // silence against.
+    pushGapMs: v.optional(v.number()),
+    pushBursts: v.optional(v.number()),
     revokedAt: v.optional(v.number()),
     // Timestamp (ms since epoch) until which pushes from this source app are
     // suppressed — notifications still land in the feed but don't wake the
@@ -164,11 +210,7 @@ export default defineSchema({
      *   - `'normal_high'` forwards priority >= 5 (default normal)
      *   - `'high_only'` forwards priority >= 7 (urgent)
      */
-    priorityFilter: v.union(
-      v.literal('all'),
-      v.literal('normal_high'),
-      v.literal('high_only')
-    ),
+    priorityFilter: v.union(v.literal('all'), v.literal('normal_high'), v.literal('high_only')),
     enabled: v.boolean(),
     createdAt: v.number(),
     /** ms-epoch of last successful POST. */
@@ -227,7 +269,9 @@ export default defineSchema({
     apnsEnvironment: v.optional(v.union(v.literal('sandbox'), v.literal('production'))),
     // SHA-256 of the key the app's native code uses to report Live Activity
     // update tokens itself, while pushr is closed and nothing is signed in.
-    liveActivityKeyHash: v.optional(v.string())
+    liveActivityKeyHash: v.optional(v.string()),
+    // IANA zone the phone was in when it last registered ("Europe/London").
+    timeZone: v.optional(v.string())
   })
     .index('by_owner', ['ownerId'])
     .index('by_token', ['expoPushToken'])
@@ -248,8 +292,28 @@ export default defineSchema({
     ownerId: v.string(),
     soundLow: v.optional(v.union(v.null(), v.string())),
     soundNormal: v.optional(v.union(v.null(), v.string())),
-    soundHigh: v.optional(v.union(v.null(), v.string()))
-  }).index('by_owner', ['ownerId']),
+    soundHigh: v.optional(v.union(v.null(), v.string())),
+    /** When read pushes are deleted (lib/clearRead.ts); missing keeps them. */
+    clearRead: v.optional(clearReadChoice),
+    /** Kinds of pushr's own notices turned off (lib/pushrSender.ts). */
+    noticesOff: v.optional(v.array(v.string()))
+  })
+    .index('by_owner', ['ownerId'])
+    .index('by_clearRead', ['clearRead']),
+
+  /** How someone groups and sorts the apps they can open (lib/appLayout.ts). One row per person. */
+  appLayouts: defineTable({ userId: v.string(), ...appLayoutFields }).index('by_user', ['userId']),
+
+  /**
+   * Someone's choice of profile photo. No `storageId` means they removed it,
+   * which keeps Google's from coming back at their next sign-in.
+   */
+  userPhotos: defineTable({
+    userId: v.string(),
+    storageId: v.optional(v.id('_storage'))
+  })
+    .index('by_user', ['userId'])
+    .index('by_storage', ['storageId']),
 
   /**
    * Notification history — every inbound notification, successful or not.
@@ -330,6 +394,19 @@ export default defineSchema({
     requestHash: v.string(),
     createdAt: v.number()
   }).index('by_app_key', ['sourceAppId', 'key']),
+
+  /**
+   * Someone's own mute of an app, owner included: its pushes skip their
+   * devices until `until` and still reach everyone else. `sourceApps.mutedUntil`
+   * is the one for everybody.
+   */
+  sourceAppMutes: defineTable({
+    sourceAppId: v.id('sourceApps'),
+    userId: v.string(),
+    until: v.number()
+  })
+    .index('by_app_user', ['sourceAppId', 'userId'])
+    .index('by_user', ['userId']),
 
   /** A shared app's push a viewer deleted from their own feed; everyone else still sees it. */
   hiddenNotifications: defineTable({
@@ -505,7 +582,9 @@ export default defineSchema({
         // activities are live.
         relevanceScore: v.optional(v.number())
       })
-    )
+    ),
+    /** Sent by pushr itself (lib/pushrSender), so recaps and push counts leave it out. */
+    notice: v.optional(v.boolean())
   })
     .index('by_owner_created', ['ownerId', 'createdAt'])
     .index('by_sourceApp_created', ['sourceAppId', 'createdAt'])
@@ -522,6 +601,29 @@ export default defineSchema({
      */
     .index('by_sourceApp_read', ['sourceAppId', 'readAt'])
     .index('by_sourceApp_replaceKey', ['sourceAppId', 'replaceKey', 'createdAt']),
+
+  /**
+   * How many of an app's pushes from one UTC day have been deleted, so totals
+   * still count them (lib/deletedPushes.ts).
+   */
+  deletedPushes: defineTable({
+    ownerId: v.string(),
+    sourceAppId: v.id('sourceApps'),
+    /** When the day starts. */
+    day: v.number(),
+    count: v.number(),
+    /** By quarter hour of the day, "0" to "95". */
+    slots: v.record(v.string(), v.number()),
+    providers: v.record(v.string(), v.number()),
+    attempted: v.number(),
+    arrived: v.number(),
+    alarms: v.number(),
+    acknowledged: v.number(),
+    lastAt: v.number()
+  })
+    .index('by_sourceAppId_and_day', ['sourceAppId', 'day'])
+    .index('by_ownerId_and_day', ['ownerId', 'day'])
+    .index('by_day', ['day']),
 
   /**
    * Per-device delivery record. One row per (notification × device) the
@@ -656,7 +758,12 @@ export default defineSchema({
   incidentUpdates: defineTable({
     incidentId: v.id('monitorIncidents'),
     sourceAppId: v.id('sourceApps'),
-    status: v.union(v.literal('investigating'), v.literal('identified'), v.literal('monitoring'), v.literal('resolved')),
+    status: v.union(
+      v.literal('investigating'),
+      v.literal('identified'),
+      v.literal('monitoring'),
+      v.literal('resolved')
+    ),
     body: v.string(),
     at: v.number(),
     authorId: v.string()
@@ -689,6 +796,8 @@ export default defineSchema({
     theme: v.optional(v.union(v.literal('auto'), v.literal('light'), v.literal('dark'))),
     websiteUrl: v.optional(v.string()),
     description: v.optional(v.string()),
+    // Leaves out the "Status page by pushr" link at the bottom of the page.
+    hideBadge: v.optional(v.boolean()),
     announcement: v.optional(
       v.object({
         text: v.string(),
@@ -757,5 +866,26 @@ export default defineSchema({
     .index('by_started', ['startedAt'])
     .index('by_sourceApp', ['sourceAppId'])
     .index('by_native_activity_id', ['nativeActivityId']),
+
+
+  /**
+   * Messages pushr sends on its own initiative (a quiet sender, a usage
+   * warning, a nudge to send a first push), one row each, so none repeats
+   * and they can be spaced out (lib/nudges.ts).
+   */
+  nudges: defineTable({
+    ownerId: v.string(),
+    kind: v.string(),
+    /** What it was about, so the same thing isn't sent twice: a month, a silence. */
+    key: v.string(),
+    at: v.number()
+  })
+    .index('by_owner_kind_key', ['ownerId', 'kind', 'key'])
+    .index('by_owner_kind_at', ['ownerId', 'kind', 'at']),
+
+
+
+
+
 
 });

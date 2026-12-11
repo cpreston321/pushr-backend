@@ -1,7 +1,8 @@
 import { v, ConvexError } from 'convex/values';
 import { internalQuery, query, mutation, type MutationCtx, type QueryCtx } from './_generated/server';
 import { components, internal } from './_generated/api';
-import { isEmailVerified, requireAuth, requireAuthIdentity } from './lib/auth';
+import { isEmailVerified, requireVerifiedEmail, requireAuth, requireAuthIdentity } from './lib/auth';
+import { requireWithinLimit, withinLimit } from './lib/limits';
 import { isServerOwner } from './lib/owners';
 import {
   getSourceAppRole,
@@ -10,8 +11,10 @@ import {
   deleteInviteLinks,
   memberCanAct,
   memberSeating,
+  personName,
   MAX_LINKS_PER_INVITE
 } from './lib/sharing';
+import { forgetMute } from './lib/mutes';
 import { inviteAcceptedEmail, inviteEmail } from './lib/email';
 import { queueEmail, userContact } from './lib/accountMail';
 import { SELF_HOSTED } from './lib/deployment';
@@ -105,6 +108,29 @@ export const listMembers = query({
   }
 });
 
+/** What to call the people on an app, its owner included. Anyone without a name is left out. */
+export const peopleNames = query({
+  args: { sourceAppId: v.id('sourceApps') },
+  returns: v.array(v.object({ userId: v.string(), name: v.string() })),
+  handler: async (ctx, args) => {
+    const userId = await requireAuth(ctx);
+    const access = await getSourceAppRole(ctx, args.sourceAppId, userId);
+    if (!access) return [];
+    const members = await ctx.db
+      .query('sourceAppMembers')
+      .withIndex('by_app', (q) => q.eq('sourceAppId', args.sourceAppId))
+      .take(100);
+    const ids = [access.app.ownerId, ...members.filter((m) => m.acceptedAt).map((m) => m.userId)];
+    const people = await Promise.all(
+      ids.map(async (id) => {
+        const name = await personName(ctx, id);
+        return name ? [{ userId: id, name }] : [];
+      })
+    );
+    return people.flat();
+  }
+});
+
 /**
  * Pending invites for the currently signed-in user, matched by email.
  * The mobile client uses this to show a banner / inbox row.
@@ -136,6 +162,8 @@ export const listMyPendingInvites = query({
           role: i.role,
           invitedBy: i.invitedBy,
           invitedByEmail: i.invitedByEmail ?? null,
+          /** Who sent it, by name, when their account has one. */
+          invitedByName: await personName(ctx, i.invitedBy),
           createdAt: i.createdAt,
           expiresAt: i.expiresAt
         };
@@ -166,14 +194,14 @@ export const inviteByEmail = mutation({
       inviter.userId,
       'owner'
     );
-    if (!canManageSharing(role)) throw new ConvexError('Source app not found');
+    if (!canManageSharing(role)) throw new ConvexError('Sender not found');
 
     const email = args.email.trim().toLowerCase();
     if (!isValidEmail(email)) {
       throw new ConvexError('Enter a valid email address');
     }
     if (inviter.email && email === inviter.email) {
-      throw new ConvexError("That's your own email — you already own this app");
+      throw new ConvexError("That's your own email — you already own this sender");
     }
 
     // Already an accepted member?
@@ -196,6 +224,8 @@ export const inviteByEmail = mutation({
     const live = existing.find((i) => !i.acceptedAt && !i.declinedAt && !i.canceledAt);
 
 
+    await requireVerifiedEmail(ctx, inviter.userId);
+    await requireWithinLimit(ctx, 'invite', inviter.userId);
     const inviterName = (await ctx.auth.getUserIdentity())?.name || inviter.email || 'Someone';
 
     if (live) {
@@ -255,7 +285,7 @@ async function joinFromInvite(
   me: { userId: string; email: string; name: string | null }
 ): Promise<{ sourceAppId: Id<'sourceApps'>; appName: string }> {
   const app = await ctx.db.get(invite.sourceAppId);
-  if (!app || app.revokedAt) throw new ConvexError('This app no longer exists');
+  if (!app || app.revokedAt) throw new ConvexError('This sender no longer exists');
   const now = Date.now();
   // An invite that predates a transfer can name the current owner.
   if (app.ownerId !== me.userId) {
@@ -384,6 +414,8 @@ export const previewInvite = query({
       role: invite.role,
       appName: app.name,
       appLogoUrl: app.logoStorageId ? await ctx.storage.getUrl(app.logoStorageId) : null,
+      /** The color its logo reads as, for the glow behind it; null without one. */
+      appLogoColor: app.logoColor ?? null,
       inviterName: invite.invitedByName ?? invite.invitedByEmail ?? 'Someone',
       status: invite.acceptedAt
         ? ('accepted' as const)
@@ -471,6 +503,7 @@ export const removeMember = mutation({
       throw new ConvexError('Member not found');
     }
     await ctx.db.delete(args.memberId);
+    await forgetMute(ctx, args.sourceAppId, member.userId);
   }
 });
 
@@ -538,7 +571,7 @@ export const leaveApp = mutation({
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx);
     const access = await getSourceAppRole(ctx, args.sourceAppId, userId);
-    if (!access) throw new ConvexError('Source app not found');
+    if (!access) throw new ConvexError('Sender not found');
     if (access.role === 'owner') {
       throw new ConvexError("Owners can't leave — revoke or transfer instead");
     }
@@ -547,6 +580,7 @@ export const leaveApp = mutation({
       .withIndex('by_app_user', (q) => q.eq('sourceAppId', args.sourceAppId).eq('userId', userId))
       .unique();
     if (member) await ctx.db.delete(member._id);
+    await forgetMute(ctx, args.sourceAppId, userId);
   }
 });
 
@@ -573,6 +607,7 @@ async function notifyInvitee(
     where: [{ field: 'email', value: args.email }]
   });
   if (user?.emailVerified === true) {
+    if (!(await withinLimit(ctx, 'invitePush', String(user._id)))) return 'none';
     await ctx.scheduler.runAfter(0, internal.expoPush.sendInvite, {
       userId: String(user._id),
       inviteId: args.inviteId,

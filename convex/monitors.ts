@@ -4,6 +4,7 @@ import type { Doc, Id } from './_generated/dataModel';
 import { requireAuth } from './lib/auth';
 import { appLocked, getSourceAppRole, requireSourceAppRole } from './lib/sharing';
 import { uptimeAllowance } from './uptime';
+import { heartbeatAllowance } from './heartbeats';
 import { updatesOf } from './incidents';
 
 const DAY_MS = 86_400_000;
@@ -84,7 +85,10 @@ export const detail = query({
       .withIndex('by_sourceApp', (q) => q.eq('sourceAppId', row.sourceAppId))
       .collect();
 
-    const onHold = args.kind === 'uptime' && (await uptimeAllowance(ctx, access.app.ownerId)).held.has(args.id);
+    const onHold =
+      args.kind === 'uptime'
+        ? (await uptimeAllowance(ctx, access.app.ownerId)).held.has(args.id)
+        : (await heartbeatAllowance(ctx, access.app.ownerId)).has(args.id);
     return {
       kind: args.kind,
       onHold,

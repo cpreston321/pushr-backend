@@ -13,6 +13,7 @@ import { grafanaAdapter } from './hooks/grafana';
 import { stripeAdapter } from './hooks/stripe';
 import { vercelAdapter } from './hooks/vercel';
 import { uptimeKumaAdapter } from './hooks/uptimeKuma';
+import { customAdapter, parseLoosely } from './hooks/custom';
 import type { Adapter } from './hooks/types';
 import { verifyHmacSha1, verifyHmacSha256, verifyStripeSignature } from './hooks/verifySignature';
 import { layoutActions, MAX_ACTIONS, type NotifAction } from './lib/actionsLayout';
@@ -20,6 +21,7 @@ import { REPLACE_KEY_MAX_LENGTH } from './lib/replace';
 import { fitHookNotification, notifyLimitError } from './lib/notifyLimits';
 import { EVERY_MAX_SEC, EVERY_MIN_SEC, GRACE_MAX_SEC, NAME_PATTERN } from './heartbeats';
 import { SLUG_PATTERN } from './statusPages';
+import { logRequest } from './requestLog';
 
 const http = httpRouter();
 
@@ -55,7 +57,7 @@ authComponent.registerRoutes(http, createAuth, { cors: SELF_HOSTED });
  *            A replay answers 200 with the original body and
  *            `Idempotent-Replay: true`.
  */
-const notifyHandler = httpAction(async (ctx, req) => {
+const notifyHandler = logged('notify', async (ctx, req) => {
   const auth = req.headers.get('authorization') ?? '';
   const match = auth.match(/^Bearer\s+(.+)$/i);
   if (!match) {
@@ -152,6 +154,16 @@ const notifyHandler = httpAction(async (ctx, req) => {
     idempotencyKey
   });
 });
+
+/** An HTTP action whose requests go in their sender's request log once answered. */
+function logged(source: string, handle: (ctx: ActionCtx, req: Request) => Promise<Response>) {
+  return httpAction(async (ctx, req) => {
+    const copy = req.clone();
+    const res = await handle(ctx, req);
+    await logRequest(ctx, source, copy, res.clone());
+    return res;
+  });
+}
 
 /** Long enough for a UUID or a caller's own composite key; short enough to index. */
 const IDEMPOTENCY_KEY_MAX_LENGTH = 255;
@@ -355,7 +367,7 @@ http.route({ path: '/notify', method: 'POST', handler: notifyHandler });
 /**
  * Webhook adapters.
  *
- * POST /hooks/{github,sentry,grafana,stripe,vercel,uptime-kuma}
+ * POST /hooks/{github,sentry,grafana,stripe,vercel,uptime-kuma,custom}
  *   Auth: Authorization: Bearer <pshr_…>
  *         — or —
  *         ?token=<pshr_…> in the query string (for services that can't
@@ -366,7 +378,7 @@ http.route({ path: '/notify', method: 'POST', handler: notifyHandler });
  *   Sentry: Sentry-Hook-Signature <hex>; Stripe: Stripe-Signature t=,v1=;
  *   Vercel: x-vercel-signature, HMAC-SHA1). Otherwise only the bearer token
  *   is checked. Grafana and Uptime Kuma don't sign webhooks, so for them the
- *   bearer is the only authenticator — DO NOT expose those hook URLs
+ *   bearer is the only authenticator (as it is for /hooks/custom) — DO NOT expose those hook URLs
  *   anywhere a third party could reach them.
  *
  * The adapter normalizes the provider payload to {title, body, priority,
@@ -381,11 +393,16 @@ const VERIFY: Record<string, VerifySignature | null> = {
   stripe: (body, h, secret) => verifyStripeSignature(body, h.get('stripe-signature'), secret),
   vercel: (body, h, secret) => verifyHmacSha1(body, h.get('x-vercel-signature'), secret),
   grafana: null,
-  'uptime-kuma': null
+  'uptime-kuma': null,
+  custom: null
 };
 
-function makeHookHandler(provider: string, adapter: Adapter) {
-  return httpAction(async (ctx, req) => {
+function makeHookHandler(
+  provider: string,
+  adapter: Adapter,
+  parse: (raw: string, headers: Headers) => unknown = (raw) => (raw.length === 0 ? {} : JSON.parse(raw))
+) {
+  return logged(provider, async (ctx, req) => {
     const url = new URL(req.url);
     const auth = req.headers.get('authorization') ?? '';
     const match = auth.match(/^Bearer\s+(.+)$/i);
@@ -420,12 +437,12 @@ function makeHookHandler(provider: string, adapter: Adapter) {
 
     let payload: unknown;
     try {
-      payload = rawBody.length === 0 ? {} : JSON.parse(rawBody);
+      payload = parse(rawBody, req.headers);
     } catch {
       return json({ error: 'Invalid JSON body' }, 400);
     }
 
-    const normalized = adapter(payload, req.headers);
+    const normalized = adapter(payload, req.headers, url.searchParams);
     if (!normalized) {
       // Adapter chose to ignore this event (e.g. GitHub "ping"). Return 200
       // with an explicit `ignored: true` so the provider's delivery logs
@@ -471,6 +488,11 @@ http.route({
   path: '/hooks/uptime-kuma',
   method: 'POST',
   handler: makeHookHandler('uptime-kuma', uptimeKumaAdapter)
+});
+http.route({
+  path: '/hooks/custom',
+  method: 'POST',
+  handler: makeHookHandler('custom', customAdapter, parseLoosely)
 });
 
 
@@ -671,6 +693,7 @@ const uptimeHandler = httpAction(async (ctx, req) => {
     if (code === 'PRO_REQUIRED') {
       return json({ error: err.data.message, code, ...(process.env.UPGRADE_URL ? { upgrade: process.env.UPGRADE_URL } : {}) }, 403);
     }
+    if (code === 'EMAIL_UNVERIFIED') return json({ error: err.data.message, code }, 403);
     if (code === 'UPTIME_LIMIT') return json({ error: err.data.message, code }, 409);
     return internalError(err);
   }
@@ -694,6 +717,7 @@ http.route({
 });
 
 
+
 http.route({
   path: '/healthz',
   method: 'GET',
@@ -704,7 +728,7 @@ http.route({
         version: BACKEND_VERSION,
         selfHosted: SELF_HOSTED,
         appleSignIn: appleSignInEnabled(),
-        // The Android app asks Google for a token for this client, so it's sent along.
+        // The app asks Google for a token for this client, so it's sent along.
         googleSignIn: googleClientId() !== null,
         googleClientId: googleClientId() ?? undefined,
         features: FEATURES,

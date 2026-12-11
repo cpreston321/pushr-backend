@@ -21,7 +21,7 @@ export const text = ({ name, confirmUrl }: WelcomeProps) => {
     '',
     confirmUrl ? `Confirm your email: ${confirmUrl}\n` : '',
     'Your first push:',
-    '1. In the app, open Apps and tap + to create a source app.',
+    '1. In the app, open Senders (Apps before version 1.2) and tap + to add one.',
     '2. Copy its token (starts with pshr_, shown once, next to a ready-to-run command).',
     '3. curl -X POST "$PUSHR_URL/notify" -H "Authorization: Bearer $PUSHR_TOKEN" -d \'{"title":"Hello from my server"}\'',
     '',
@@ -54,8 +54,8 @@ export default function WelcomeEmail({ name, confirmUrl }: WelcomeProps) {
         <Text style={{ margin: 0, paddingBottom: 18, fontSize: 12, fontWeight: 600, letterSpacing: '.06em', textTransform: 'uppercase', color: C.dim }}>
           Your first push, in a minute
         </Text>
-        <Step n={1} title="Create a source app">
-          In the app, open Apps and tap +. One per project, script or service.
+        <Step n={1} title="Add a sender">
+          In the app, open Senders (Apps before version 1.2) and tap +. One per project, script or service.
         </Step>
         <Step n={2} title="Copy its token">
           It starts with <Code>pshr_</Code> and is shown once, next to a ready-to-run command with your server URL filled in.

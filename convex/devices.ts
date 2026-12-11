@@ -1,6 +1,7 @@
 import { v, ConvexError } from 'convex/values';
 import { query, mutation, internalMutation } from './_generated/server';
 import { requireAuth } from './lib/auth';
+import { requireWithinLimit } from './lib/limits';
 import { queueEmail, userContact } from './lib/accountMail';
 import { phoneStoppedEmail } from './lib/email';
 import { sha256Hex } from './lib/tokens';
@@ -29,11 +30,13 @@ export const register = mutation({
     model: v.optional(v.string()),
     osVersion: v.optional(v.string()),
     appVersion: v.optional(v.string()),
-    apnsEnvironment: v.optional(v.union(v.literal('sandbox'), v.literal('production')))
+    apnsEnvironment: v.optional(v.union(v.literal('sandbox'), v.literal('production'))),
+    timeZone: v.optional(v.string())
   },
   returns: v.id('devices'),
   handler: async (ctx, args) => {
     const ownerId = await requireAuth(ctx);
+    const timeZone = validTimeZone(args.timeZone);
     const existing = await ctx.db
       .query('devices')
       .withIndex('by_token', (q) => q.eq('expoPushToken', args.expoPushToken))
@@ -55,12 +58,14 @@ export const register = mutation({
         osVersion: args.osVersion ?? existing.osVersion,
         appVersion: args.appVersion ?? existing.appVersion,
         apnsEnvironment: args.apnsEnvironment ?? existing.apnsEnvironment,
+        timeZone: timeZone ?? existing.timeZone,
         enabled: true,
         invalidatedAt: undefined,
         lastSeenAt: now
       });
       return existing._id;
     }
+    await requireWithinLimit(ctx, 'addDevice', ownerId);
     return await ctx.db.insert('devices', {
       ownerId,
       expoPushToken: args.expoPushToken,
@@ -70,12 +75,22 @@ export const register = mutation({
       osVersion: args.osVersion,
       appVersion: args.appVersion,
       apnsEnvironment: args.apnsEnvironment,
+      timeZone,
       enabled: true,
       lastSeenAt: now,
       createdAt: now
     });
   }
 });
+
+function validTimeZone(zone: string | undefined): string | undefined {
+  if (!zone || zone.length > 64) return undefined;
+  try {
+    return new Intl.DateTimeFormat('en-US', { timeZone: zone }).resolvedOptions().timeZone;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * Called on sign-out so a phone stops receiving the account's pushes. Keyed
@@ -91,7 +106,8 @@ export const unregister = mutation({
       .withIndex('by_token', (q) => q.eq('expoPushToken', args.expoPushToken))
       .collect();
     for (const row of rows) {
-      if (row.ownerId === ownerId) await ctx.db.delete(row._id);
+      if (row.ownerId !== ownerId) continue;
+      await ctx.db.delete(row._id);
     }
   }
 });

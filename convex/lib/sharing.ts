@@ -1,6 +1,7 @@
 import { ConvexError } from 'convex/values';
 import type { QueryCtx, MutationCtx } from '../_generated/server';
 import type { Doc, Id } from '../_generated/dataModel';
+import { components } from '../_generated/api';
 
 /**
  * Sharing roles, from least to most privileged.
@@ -55,12 +56,16 @@ export async function requireSourceAppRole(
 ): Promise<{ app: Doc<'sourceApps'>; role: SourceAppRole; canAct: boolean }> {
   const access = await getSourceAppRole(ctx, sourceAppId, userId);
   if (!access || ROLE_RANK[access.role] < ROLE_RANK[minRole]) {
-    throw new ConvexError('Source app not found');
+    throw new ConvexError('Sender not found');
   }
   // A locked app takes no changes from any client, its owner's included. Only
   // mutations are refused (a query has no scheduler): reading stays open.
-  if (minRole !== 'viewer' && 'scheduler' in ctx && (await appLocked(ctx, sourceAppId))) {
-    throw new ConvexError('This is pushr’s own app. It’s changed from the backend only.');
+  if (minRole !== 'viewer' && 'scheduler' in ctx && (access.app.system || (await appLocked(ctx, sourceAppId)))) {
+    throw new ConvexError(
+      access.app.system
+        ? 'This is pushr’s own sender. Mute it here, or turn its notices off in Settings.'
+        : 'This is pushr’s own sender. It’s changed from the backend only.'
+    );
   }
   return access;
 }
@@ -71,9 +76,13 @@ export async function requireSourceAppRole(
  * PUSHR_STATUS_PAGE); clients see it read-only. Self-hosted, no app is.
  */
 export async function appLocked(ctx: QueryCtx | MutationCtx, sourceAppId: Id<'sourceApps'>): Promise<boolean> {
-  let locked = false;
+  return (await lockedSourceAppId(ctx)) === sourceAppId;
+}
+
+/** The one sender that can't be deleted, if any; read once for a whole list. */
+export async function lockedSourceAppId(ctx: QueryCtx | MutationCtx): Promise<Id<'sourceApps'> | null> {
+  let locked: Id<'sourceApps'> | null = null;
   void ctx;
-  void sourceAppId;
   return locked;
 }
 
@@ -139,6 +148,15 @@ export async function memberSeating(
     .map((m) => m.userId);
   let seats = accepted.length;
   return { seated: accepted.slice(0, seats), paused: accepted.slice(seats) };
+}
+
+/** The name on someone's account, or null if they never gave one. */
+export async function personName(ctx: QueryCtx | MutationCtx, userId: string): Promise<string | null> {
+  const user = await ctx.runQuery(components.betterAuth.adapter.findOne, {
+    model: 'user',
+    where: [{ field: '_id', value: userId }]
+  });
+  return (user?.name ? String(user.name).trim() : '') || null;
 }
 
 /** Everyone whose devices get the app's pushes: the owner and seated members. */

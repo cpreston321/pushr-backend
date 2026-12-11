@@ -372,6 +372,41 @@ export const sendInvite = internalAction({
   }
 });
 
+/**
+ * A push from pushr itself rather than from a source app: no feed row, no
+ * delivery rows. Goes to the given Expo tokens and, with `ownerId`, to every
+ * device that account has.
+ */
+export const sendDirect = internalAction({
+  args: {
+    tokens: v.array(v.string()),
+    ownerId: v.optional(v.string()),
+    title: v.string(),
+    body: v.string(),
+    data: v.record(v.string(), v.string())
+  },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const devices = args.ownerId
+      ? await ctx.runQuery(internal.expoPushHelpers.activeDevicesForOwner, { ownerId: args.ownerId })
+      : [];
+    const to = [...new Set([...args.tokens, ...devices.map((d) => d.expoPushToken)])];
+    const messages: ExpoMessage[] = to.map((token) => ({
+      to: token,
+      title: args.title,
+      body: args.body,
+      data: args.data,
+      priority: 'high',
+      sound: 'default',
+      channelId: ANDROID_DEFAULT_CHANNEL
+    }));
+    for (let i = 0; i < messages.length; i += EXPO_CHUNK) {
+      await sendToExpo(messages.slice(i, i + EXPO_CHUNK));
+    }
+    return null;
+  }
+});
+
 const liveUpdateResult = v.object({
   attempted: v.number(),
   success: v.number(),

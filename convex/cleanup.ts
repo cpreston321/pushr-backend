@@ -1,9 +1,12 @@
 import { v } from 'convex/values';
-import { internalMutation } from './_generated/server';
+import { internalMutation, type MutationCtx } from './_generated/server';
+import type { Doc, Id } from './_generated/dataModel';
 import { deleteInviteLinks } from './lib/sharing';
 import { deleteNotificationCascade } from './lib/notificationCascade';
 import { components, internal } from './_generated/api';
 import { isLogoBlob } from './lib/logoBlob';
+import { DELETED_PUSHES_KEEP_MS } from './lib/deletedPushes';
+import { isDoneWith } from './lib/readCleanup';
 
 /**
  * Scheduled cleanup of stale rows. Wired up in convex/crons.ts.
@@ -89,6 +92,139 @@ export const sweepNotifications = internalMutation({
       });
     }
     return deleted;
+  }
+});
+
+/** Deletes the pushes of everyone who has read ones deleted, once they've been read long enough. */
+export const sweepRead = internalMutation({
+  args: { cursor: v.union(v.string(), v.null()) },
+  handler: async (ctx, { cursor }) => {
+    const page = await ctx.db
+      .query('userPrefs')
+      .withIndex('by_clearRead', (q) => q.gt('clearRead', undefined))
+      .paginate({ cursor, numItems: BATCH_SIZE });
+    for (const prefs of page.page) {
+      await ctx.scheduler.runAfter(0, internal.cleanup.sweepReadForOwner, {
+        ownerId: prefs.ownerId,
+        cursor: null
+      });
+    }
+    if (!page.isDone) {
+      await ctx.scheduler.runAfter(0, internal.cleanup.sweepRead, { cursor: page.continueCursor });
+    }
+  }
+});
+
+/** Their choice, and when a push must have been read by to go now; null for someone who keeps theirs. */
+async function readCutoff(ctx: MutationCtx, ownerId: string) {
+  const prefs = await ctx.db
+    .query('userPrefs')
+    .withIndex('by_owner', (q) => q.eq('ownerId', ownerId))
+    .unique();
+  const choice = prefs?.clearRead;
+  if (!choice) return null;
+  return { choice, cutoff: Date.now() - (choice === 'smart' ? 1 : choice) * DAY_MS };
+}
+
+const readBefore = (ctx: MutationCtx, sourceAppId: Id<'sourceApps'>, cutoff: number) =>
+  ctx.db
+    .query('notifications')
+    .withIndex('by_sourceApp_read', (q) =>
+      q.eq('sourceAppId', sourceAppId).gt('readAt', 0).lt('readAt', cutoff)
+    );
+
+export const sweepReadForOwner = internalMutation({
+  args: { ownerId: v.string(), cursor: v.union(v.string(), v.null()) },
+  handler: async (ctx, { ownerId, cursor }) => {
+    const theirs = await readCutoff(ctx, ownerId);
+    if (!theirs) return;
+    const { cutoff } = theirs;
+    const page = await ctx.db
+      .query('sourceApps')
+      .withIndex('by_owner', (q) => q.eq('ownerId', ownerId))
+      .paginate({ cursor, numItems: BATCH_SIZE });
+    for (const app of page.page) {
+      if (!(await readBefore(ctx, app._id, cutoff).first())) continue;
+      await ctx.scheduler.runAfter(0, internal.cleanup.sweepReadInApp, {
+        sourceAppId: app._id,
+        cutoff,
+        cursor: null
+      });
+    }
+    if (!page.isDone) {
+      await ctx.scheduler.runAfter(0, internal.cleanup.sweepReadForOwner, {
+        ownerId,
+        cursor: page.continueCursor
+      });
+    }
+  }
+});
+
+export const sweepReadInApp = internalMutation({
+  // The cutoff is passed along, as a cursor only continues the same range.
+  args: {
+    sourceAppId: v.id('sourceApps'),
+    cutoff: v.number(),
+    cursor: v.union(v.string(), v.null())
+  },
+  handler: async (ctx, { sourceAppId, cutoff, cursor }) => {
+    const app = await ctx.db.get(sourceAppId);
+    if (!app) return;
+    // They may have turned it off, or chosen longer, since this began.
+    const allowed = await readCutoff(ctx, app.ownerId);
+    if (!allowed || cutoff > allowed.cutoff) return;
+    // Read is shared: one person reading a push would delete it for the rest.
+    const member = await ctx.db
+      .query('sourceAppMembers')
+      .withIndex('by_app', (q) => q.eq('sourceAppId', sourceAppId))
+      .first();
+    if (member) return;
+
+    const page = await readBefore(ctx, sourceAppId, cutoff).paginate({
+      cursor,
+      numItems: BATCH_SIZE
+    });
+    for (const n of page.page) {
+      if (isDoneWith(await shownFor(ctx, n), cutoff, allowed.choice)) {
+        await deleteNotificationCascade(ctx, n._id);
+      }
+    }
+    if (!page.isDone) {
+      await ctx.scheduler.runAfter(0, internal.cleanup.sweepReadInApp, {
+        sourceAppId,
+        cutoff,
+        cursor: page.continueCursor
+      });
+    }
+  }
+});
+
+/** The push the feed shows for `n`: an earlier version is kept as long as the latest one. */
+async function shownFor(ctx: MutationCtx, n: Doc<'notifications'>): Promise<Doc<'notifications'>> {
+  if (!n.replacedBy || !n.replaceKey) return n;
+  const key = n.replaceKey;
+  const latest = await ctx.db
+    .query('notifications')
+    .withIndex('by_sourceApp_replaceKey', (q) =>
+      q.eq('sourceAppId', n.sourceAppId).eq('replaceKey', key)
+    )
+    .order('desc')
+    .filter((q) => q.neq(q.field('pending'), true))
+    .first();
+  return latest ?? n;
+}
+
+export const sweepDeletedPushes = internalMutation({
+  args: {},
+  handler: async (ctx) => {
+    const batch = await ctx.db
+      .query('deletedPushes')
+      .withIndex('by_day', (q) => q.lt('day', Date.now() - DELETED_PUSHES_KEEP_MS - DAY_MS))
+      .take(BATCH_SIZE);
+    for (const row of batch) await ctx.db.delete(row._id);
+    if (batch.length === BATCH_SIZE) {
+      await ctx.scheduler.runAfter(0, internal.cleanup.sweepDeletedPushes, {});
+    }
   }
 });
 
@@ -282,8 +418,8 @@ export const sweepEmailSends = internalMutation({
  * is deleted rather than hosted forever. A day's grace covers an upload still
  * waiting for its attach; one that couldn't be a logo gets an hour.
  *
- * Logos on `sourceApps` and `statusPages` are the only things that hold a
- * storage id. A new field that does must be checked here.
+ * Every field that holds a storage id must be checked here, or its files are
+ * deleted a day after they're uploaded.
  */
 const ORPHAN_UPLOAD_GRACE_MS = DAY_MS;
 const REFUSED_UPLOAD_GRACE_MS = 60 * 60 * 1000;
@@ -315,6 +451,11 @@ export const sweepStorage = internalMutation({
         .withIndex('by_logo', (q) => q.eq('logoStorageId', blob._id))
         .first();
       if (statusPage) continue;
+      const photo = await ctx.db
+        .query('userPhotos')
+        .withIndex('by_storage', (q) => q.eq('storageId', blob._id))
+        .first();
+      if (photo) continue;
       await ctx.storage.delete(blob._id);
       deleted++;
     }
@@ -360,6 +501,7 @@ export const runAll = internalMutation({
   args: {},
   handler: async (ctx) => {
     await ctx.scheduler.runAfter(0, internal.cleanup.sweepNotifications, {});
+    await ctx.scheduler.runAfter(0, internal.cleanup.sweepDeletedPushes, {});
     await ctx.scheduler.runAfter(0, internal.cleanup.sweepLiveActivities, {});
     await ctx.scheduler.runAfter(0, internal.cleanup.sweepInvalidDevices, {});
     await ctx.scheduler.runAfter(0, internal.cleanup.sweepInvites, {});
@@ -368,6 +510,8 @@ export const runAll = internalMutation({
     await ctx.scheduler.runAfter(0, internal.cleanup.sweepStorage, {});
     await ctx.scheduler.runAfter(0, internal.pairing.sweep, {});
     await ctx.scheduler.runAfter(0, internal.signInThrottle.sweep, {});
+    // Every limit refills within an hour, so a row made before yesterday holds nothing worth keeping.
+    await ctx.runMutation(components.rateLimiter.lib.clearAll, { before: Date.now() - 24 * 60 * 60 * 1000 });
     await ctx.scheduler.runAfter(0, internal.cleanup.sweepExpiredAuth, { model: 'session', cursor: null });
     await ctx.scheduler.runAfter(0, internal.cleanup.sweepExpiredAuth, { model: 'verification', cursor: null });
   }

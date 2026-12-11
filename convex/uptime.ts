@@ -13,7 +13,8 @@ import {
 import { internal } from './_generated/api';
 import type { Doc, Id } from './_generated/dataModel';
 import { appForToken } from './lib/appToken';
-import { requireAuth } from './lib/auth';
+import { requireAuth, requireVerifiedEmail } from './lib/auth';
+import { requireWithinLimit } from './lib/limits';
 import { appLocked, listAccessibleSourceApps, requireSourceAppRole } from './lib/sharing';
 import { hostToResolve, unsafeMonitorUrlReason } from './lib/safeUrl';
 import { closeIncident, formatDuration, monitorAlert, openIncident, recentOutages, type MonitorRef } from './lib/monitors';
@@ -96,6 +97,7 @@ async function upsert(ctx: MutationCtx, app: Doc<'sourceApps'>, name: string, c:
     .query('uptimeChecks')
     .withIndex('by_sourceApp_and_name', (q) => q.eq('sourceAppId', app._id).eq('name', name))
     .unique();
+  if (existing?.url !== fields.url) await requireVerifiedEmail(ctx, app.ownerId);
   if (existing) {
     // A changed target starts over: its old failures say nothing about the new one.
     const retarget = existing.url !== fields.url || existing.method !== fields.method || existing.keyword !== fields.keyword;
@@ -349,6 +351,7 @@ export const checkNow = mutation({
   handler: async (ctx, args) => {
     const c = await editable(ctx, args.id);
     if (c.status === 'paused') throw new ConvexError('Resume it first.');
+    await requireWithinLimit(ctx, 'checkNow', c._id);
     await ctx.db.patch(c._id, { dueAt: c.intervalSec * 1000 + Date.now() });
     await ctx.scheduler.runAfter(0, internal.uptime.runCheck, { id: c._id });
     return null;
@@ -414,9 +417,18 @@ export const testUrl = action({
     error: v.optional(v.string())
   }),
   handler: async (ctx, args) => {
-    if (!(await ctx.auth.getUserIdentity())) throw new ConvexError('Unauthenticated');
+    const userId = await requireAuth(ctx);
     const unsafe = unsafeMonitorUrlReason(args.url);
     if (unsafe) return { ok: false, error: unsafe.replace(/^url /, 'The address ') };
+    // Answered, not thrown: the form shows this where the result goes.
+    try {
+      await requireVerifiedEmail(ctx, userId);
+      await requireWithinLimit(ctx, 'testUrl', userId);
+    } catch (err) {
+      const message = (err as { data?: { message?: string } }).data?.message;
+      if (!message) throw err;
+      return { ok: false, error: message };
+    }
     return await probe(ctx, { url: args.url, method: args.method ?? 'GET', timeoutSec: TIMEOUT_DEFAULT_SEC, keyword: args.keyword || undefined });
   }
 });

@@ -3,9 +3,14 @@
 Every endpoint lives at your server's site URL, referenced below as
 `$PUSHR_URL`. On pushr cloud, the app's **API & token** sheet shows it and
 can copy a ready-to-run curl example; self-hosted, it's your Convex
-deployment's `https://<your-deployment>.convex.site`. Every authenticated endpoint takes a source-app bearer token
-(`pshr_…`) created from the mobile app's **Apps** tab and referenced as
+deployment's `https://<your-deployment>.convex.site`. Every authenticated endpoint takes a sender bearer token
+(`pshr_…`) created from the mobile app's **Senders** tab and referenced as
 `$PUSHR_TOKEN`.
+
+A **sender** is anything that sends you pushes: a shop, a server, a script. Each
+has its own token, name and logo. Before version 1.2 pushr called them apps, and
+a few names in the API still do, such as `APP_PAUSED` and the `app` argument
+agents use.
 
 ---
 
@@ -21,6 +26,7 @@ deployment's `https://<your-deployment>.convex.site`. Every authenticated endpoi
 | POST   | `/hooks/stripe`       | Stripe webhook adapter                               | Bearer **or** `?token=`             |
 | POST   | `/hooks/vercel`       | Vercel webhook adapter                               | Bearer **or** `?token=`             |
 | POST   | `/hooks/uptime-kuma`  | Uptime Kuma webhook adapter                          | Bearer **or** `?token=`             |
+| POST   | `/hooks/custom`       | Any other webhook                                    | Bearer **or** `?token=`             |
 | GET, POST | `/heartbeat/<name>` | A job checked in; also `/start` and `/fail`          | `Authorization: Bearer $PUSHR_TOKEN` |
 | DELETE | `/heartbeat/<name>`   | Stop watching a heartbeat                            | `Authorization: Bearer $PUSHR_TOKEN` |
 | PUT, GET, DELETE | `/uptime/<name>` | Create, read or remove an uptime check          | `Authorization: Bearer $PUSHR_TOKEN` |
@@ -35,8 +41,8 @@ Self-hosted servers also answer `POST /pair`, which the app uses to redeem a con
 
 ## `POST /notify`
 
-Sends one notification to every device the source app's owner has
-registered (and to every accepted member's devices, if the app is shared).
+Sends one notification to every device the sender's owner has
+registered (and to every accepted member's devices, if the sender is shared).
 
 ### Minimal example
 
@@ -83,7 +89,7 @@ Content-Type: application/json
 | `priority` | number 1–10 \| string | `1`–`6` and `"low"`/`"normal"`/`"default"` deliver at default priority. `7`–`10` and `"high"` wake the device with a high-priority push. Defaults to normal. Anything else is a `400`. See [Priority and interruption](#priority-and-interruption). |
 | `deliverAt` | number (ms-epoch) | Schedule the push for a future time. Must be ≥ now − 60 s and within the next 365 days. Must be a number: an ISO string is ignored and the push sends at once. On pushr cloud, counts toward your monthly quota when accepted. See [Scheduled delivery](#scheduled-delivery). |
 | `ack` | object | Ack-or-escalate alarm — see [Ack-or-escalate](#ack-or-escalate). |
-| `critical` | boolean | Ring through mute and Do Not Disturb, where the source app allows critical alerts. See [Critical alerts](#critical-alerts). |
+| `critical` | boolean | Ring through mute and Do Not Disturb, where the sender allows critical alerts. See [Critical alerts](#critical-alerts). |
 
 #### Interaction
 
@@ -134,9 +140,9 @@ Priority also sets how hard the push may interrupt on iOS:
 | `4`–`6`, `"normal"` (default)  | active                 | A normal banner and sound                            |
 | `7`–`10`, `"high"`             | time-sensitive         | Breaks through Focus and the notification summary    |
 | any push with `ack`            | time-sensitive         | Same, for every re-push until acknowledged           |
-| critical, where the app allows it | critical            | Plays its sound even with the ringer off or in Do Not Disturb |
+| critical, where the sender allows it | critical            | Plays its sound even with the ringer off or in Do Not Disturb |
 
-During a source app's quiet hours, pushes are delivered as passive unless they
+During a sender's quiet hours, pushes are delivered as passive unless they
 need acknowledgment.
 
 ### Links and images
@@ -258,7 +264,7 @@ X-Pushr-Action: <action.id>
 
 `callbackUrl` must be a public `https://` URL: localhost, private-network
 and link-local addresses are rejected, and redirects are not followed. pushr
-records only the response status, never the body. Members of a shared app
+records only the response status, never the body. Members of a shared sender
 can run callbacks and replies too. The owner can turn that off for a viewer
 (in the app's Sharing, tap the member): they can still open links, and their
 pushes arrive without the other buttons.
@@ -284,7 +290,7 @@ where users normally respond.
 
 Turn a notification into an on-call-style alarm that re-pushes at high
 priority — ignoring quiet hours — until the user taps it. A muted source
-app stays silent.
+sender stays silent.
 
 ```jsonc
 {
@@ -306,16 +312,16 @@ the loop. Un-acked notifications are listed at the top of the feed with an
 
 ### On-call escalation
 
-When a source app is shared with teammates, its owner can set an on-call
-rotation in the app (source app → **On-call**). An urgent push then reaches
+When a sender is shared with teammates, its owner can set an on-call
+rotation in the app (sender → **On-call**). An urgent push then reaches
 the first person on call only, and one more person each time it goes
 unacknowledged, instead of waking everyone at once.
 
 <!-- oncall-demo --><!-- /oncall-demo -->
 
 - **Urgent** means a push with `ack`, or priority `7` or higher. Everything
-  else still goes to everyone on the app.
-- Each round waits the push's `ack.timeoutSec`, or the app's **Escalate
+  else still goes to everyone who gets its pushes.
+- Each round waits the push's `ack.timeoutSec`, or the sender's **Escalate
   after** time (1 to 60 minutes) when the push has no `ack`. pushr adds an
   ack loop long enough to reach everyone on the rotation.
 - Acknowledging on any phone stops it for everyone.
@@ -326,14 +332,14 @@ unacknowledged, instead of waking everyone at once.
   and at most 10.
 
 Nothing changes in the request: the same `/notify` call pages one person or
-everyone, depending on the app's settings.
+everyone, depending on the sender's settings.
 
 ### Critical alerts
 
 A critical alert plays its sound even when the phone is muted or in Do Not
 Disturb, like a severe weather alert. Because it overrides the user's own
-settings, the sender can't turn it on alone: the source app's owner chooses
-in the app (source app → **Critical alerts**) which pushes may ring through:
+settings, a request can't turn it on alone: the sender's owner chooses
+in the app (sender → **Critical alerts**) which pushes may ring through:
 
 | Setting | What rings through |
 | ------- | ------------------ |
@@ -345,7 +351,7 @@ in the app (source app → **Critical alerts**) which pushes may ring through:
 { "title": "Freezer above -10°C", "body": "Walk-in #2 · 4°C", "priority": "high", "critical": true }
 ```
 
-- Critical alerts ignore quiet hours. A **muted** source app stays silent.
+- Critical alerts ignore quiet hours. A **muted** sender stays silent.
 - Each phone also asks its owner's permission the first time it's turned on.
 - iOS rings through mute only once Apple has approved pushr's critical-alerts
   entitlement. Until then these pushes arrive as time-sensitive.
@@ -375,7 +381,7 @@ replaces the last instead of stacking up.
 - Each push is still a full notification, with its own sound, priority and
   quota. Use a lower priority for routine updates and `high` when it gets
   worse.
-- Keys are per source app, so two apps can use the same key safely.
+- Keys are per sender, so two senders can use the same key safely.
 - Send a key at most every few seconds. Many sends a second under one key
   contend with each other and some can fail with a `500`; for that pace,
   use a Live Activity.
@@ -551,7 +557,7 @@ app. It's watched from then on.
 | `DELETE /heartbeat/<name>` | Stop watching it. |
 
 `<name>` is up to 64 letters, digits, dots, dashes or underscores, and is
-unique within the source app.
+unique within the sender.
 
 | Query | Notes |
 | ----- | ----- |
@@ -579,15 +585,15 @@ heartbeat is down or paused.
   recovers. A heartbeat that flaps sends at most 3 down alerts an hour;
   past that its status still changes, without a push. Each down alert that
   was sent gets its recovery.
-- Alerts come from the token's source app and use the replace key
+- Alerts come from the token's sender and use the replace key
   `heartbeat:<name>`, so the recovery replaces the alert and the feed keeps
-  the history. They follow the app's mutes and quiet hours like any push,
+  the history. They follow the sender's mutes and quiet hours like any push,
   and don't count toward your monthly quota.
 - Lateness is checked every minute.
 - Ping as often as you like: pings don't count toward your quota, and
   repeats within 10 seconds are ignored.
 - On pushr cloud, Free includes 3 heartbeats and Pro 100, across all your
-  apps; a single source app holds at most 50. Heartbeats made before a
+  senders; a single sender holds at most 50. Heartbeats made before a
   downgrade keep running.
 
 ### Report failures and durations
@@ -684,7 +690,7 @@ The name follows the same rules as a heartbeat's.
 
 Alerts work like a heartbeat's: one per outage, at most 3 down alerts an hour,
 the recovery replaces the alert (replace key `uptime:<name>`), and they follow
-the app's mutes, quiet hours, [on-call](#on-call-escalation) and
+the sender's mutes, quiet hours, [on-call](#on-call-escalation) and
 [critical alerts](#critical-alerts). They don't count toward your quota.
 Checks come from pushr's servers (your own Convex deployment, if you self-host)
 with the user agent `pushr-uptime/1`.
@@ -702,7 +708,7 @@ start again by themselves when you upgrade.
 
 ## Status pages
 
-A status page shows some of an app's heartbeats and uptime checks to anyone,
+A status page shows some of a sender's heartbeats and uptime checks to anyone,
 at `status.pushr.sh/<slug>`: whether each is up now, 90 days of uptime, and recent
 incidents. Create one in the app (**Monitors → + → Status page**), choose its
 address, title and monitors, and give each monitor a public name if you like.
@@ -714,12 +720,12 @@ Addresses are 3 to 40 lowercase letters, digits or dashes; a few, such as
 
 ### Branding
 
-Out of the box a page uses the source app's logo and color. In the page's
+Out of the box a page uses the sender's logo and color. In the page's
 editor you can also set:
 
 | Option | Notes |
 | ------ | ----- |
-| Logo | Upload one for the page, or keep the app's. |
+| Logo | Upload one for the page, or keep the sender's. |
 | Accent color | Tints the page's banner and highlights. Status colors stay green, amber and red. |
 | Theme | Auto (follows the visitor), light or dark. |
 | Website | A link back to your site at the top. |
@@ -744,11 +750,11 @@ time. The page lists 90 days of them, newest first, grouped by day.
 a monitor, then its incident: give it a title (up to 80 characters, like
 *Checkout errors*) and post updates as it goes, each marked **Investigating**,
 **Identified**, **Monitoring** or **Resolved**, up to 1,000 characters. Anyone
-who can edit the app can post, so whoever's on call can; an AI agent can too,
+who can edit the sender can post, so whoever's on call can; an AI agent can too,
 with the [`incident_update` tool](#the-tools). An incident holds up to 30
 updates. The latest update's status is the incident's on the page; without
 one it shows *Ongoing* or *Resolved*. Updates are part of Pro, with status
-pages, and go with the incident: after 90 days, or when its monitor or app is
+pages, and go with the incident: after 90 days, or when its monitor or sender is
 deleted.
 
 The page's data is public JSON, for your own page or a widget:
@@ -830,14 +836,16 @@ POST /hooks/grafana?token=$PUSHR_TOKEN
 POST /hooks/stripe?token=$PUSHR_TOKEN
 POST /hooks/vercel?token=$PUSHR_TOKEN
 POST /hooks/uptime-kuma?token=$PUSHR_TOKEN
+POST /hooks/custom?token=$PUSHR_TOKEN
 ```
 
 Stripe, Vercel and Uptime Kuma need a server whose `/healthz` lists
-`hooks-stripe-vercel-kuma`; pushr cloud has them.
+`hooks-stripe-vercel-kuma`, and the custom one needs `customHook`.
 
 Auth: either `Authorization: Bearer $PUSHR_TOKEN` (when the provider lets
 you customize headers) or `?token=$PUSHR_TOKEN` in the query string.
-Payloads must be JSON; a form-encoded delivery gets `400 Invalid JSON body`.
+Payloads must be JSON; a form-encoded delivery gets `400 Invalid JSON body`,
+except at `/hooks/custom`.
 
 <!-- webhook-demo --><!-- /webhook-demo -->
 
@@ -862,7 +870,7 @@ Everything else (other `pull_request` and `issues` actions, releases that
 aren't published, successful runs, deployments still queued or in progress,
 and `ping`) is acknowledged with `200 { ignored: true }` and sends nothing.
 
-To sign deliveries, open the source app in the iOS app → **API & token** →
+To sign deliveries, open the sender in the iOS app → **API & token** →
 **Webhooks** → **GitHub** and paste the same secret you set in GitHub. Once
 it's saved, pushr checks `X-Hub-Signature-256` on every delivery and a
 mismatch returns `401`.
@@ -947,9 +955,42 @@ URL `$PUSHR_URL/hooks/uptime-kuma?token=…`. A monitor becomes
 Uptime Kuma doesn't sign webhooks, so the token is the only authenticator —
 keep the URL private.
 
+#### Anything else
+
+`$PUSHR_URL/hooks/custom?token=…` takes a webhook from any service, as JSON, a
+form or plain text:
+
+```bash
+curl "$PUSHR_URL/hooks/custom?token=$PUSHR_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"title":"New booking","body":"Ana, Friday at 2"}'
+```
+
+| Push       | Taken from                                |
+| ---------- | ----------------------------------------- |
+| `title`    | `title` or `subject`                      |
+| `body`     | `body`, `message`, `text` or `content`, or the whole of a plain-text request |
+| `priority` | `priority`, 1–10                          |
+| `url`      | `url` or `link`                           |
+| `image`    | `image`                                   |
+
+If you can't change what the service sends, write the push in the address.
+`{{field}}` is filled in from the payload, with dots for nested fields, and
+`title`, `body`, `url` and `priority` in the address win over the payload's.
+URL-encode them; this is `title=Order {{name}}` and
+`body=From {{customer.name}}`:
+
+```
+$PUSHR_URL/hooks/custom?token=…&title=Order%20%7B%7Bname%7D%7D&body=From%20%7B%7Bcustomer.name%7D%7D
+```
+
+With no title or body in either place, the push is "New message" and lists the
+first 8 fields by the names `{{…}}` takes. An empty request is ignored. Custom
+webhooks aren't signed, so keep the address private.
+
 #### Signing secrets
 
-A single source app can be wired to multiple providers — each with its own
+A single sender can be wired to multiple providers — each with its own
 signing secret. Configure them independently in **API & token → Webhooks**.
 
 | Provider | Header                  | Format         | Notes                  |
@@ -960,6 +1001,7 @@ signing secret. Configure them independently in **API & token → Webhooks**.
 | Stripe   | `Stripe-Signature`      | `t=<unix>,v1=<hex>`, HMAC-SHA256 of `<t>.<body>` | Required when set; older than 5 minutes is refused |
 | Vercel   | `x-vercel-signature`    | bare `<hex>`, HMAC-SHA1 | Required when set |
 | Uptime Kuma | —                    | —              | Bearer-only (no signing) |
+| Custom   | —                       | —              | Bearer-only (no signing) |
 
 When a secret is set for a provider that supports signing, every inbound
 delivery to `/hooks/{provider}` must carry a valid signature or pushr
@@ -1023,8 +1065,8 @@ pushr is an [MCP](https://modelcontextprotocol.io) server, so Claude,
 ChatGPT, Cursor and other AI agents can reach you on your iPhone: ask before
 they do something you'd want a say in, wait for your tap, tell you when
 they're done, and show long tasks on your Lock Screen. There's no token to
-copy: the agent signs in to your pushr account, and you choose which apps it
-may use. This is a pushr cloud feature.
+copy: the agent signs in to your pushr account, and you choose which senders it
+may use: all of them, those you add later included, or only some. This is a pushr cloud feature.
 
 ### Add pushr to your agent
 
@@ -1047,15 +1089,16 @@ The agent then opens **pushr.sh/connect** in your browser:
 1. **Sign in** with your pushr email and password. Made your account with
    Sign in with Apple? Choose **Email me a sign-in link** instead. Accounts
    are created in the app, not here.
-2. **Choose the apps** the agent may send as, one or more. Its notifications
-   come from those apps, like any other push, and it can read their
-   monitors. With more than one, the agent picks the app for each message.
+2. **Choose the senders** the agent may send as: **All senders**, which takes
+   in any you add later, or only the ones you pick. Its notifications come
+   from those senders, like any other push, and it can read their monitors.
+   With more than one, the agent picks the sender for each message.
 3. **Allow.** You're sent back to the agent, connected.
 <!-- /agents-connect -->
 
-The app's **Settings → AI agents** lists what's connected, which apps each
+The app's **Settings → AI agents** lists what's connected, which senders each
 one uses and when it was last used. Tap one to disconnect it; it has to sign
-in again to come back. Deleting an app removes it from every agent.
+in again to come back. Deleting a sender removes it from every agent.
 
 ### The tools
 
@@ -1066,11 +1109,13 @@ in again to come back. Deleting an app removes it from every agent.
 | `get_answer` | Keeps waiting for, or checks, the answer to an `ask` |
 | `notify` | Sends a notification: `title`, `body`, `priority` (`low`, `normal`, `high`), `url`, `replace_key` |
 | `progress` | Shows a task as a Live Activity. Call it again with the same `id` to move it on; `outcome: "success"` or `"failure"` ends it |
-| `monitors` | The state of the chosen apps' uptime checks and heartbeats, worst first |
+| `monitors` | The state of the chosen senders' uptime checks and heartbeats, worst first |
 | `incident_update` | Posts an update to a monitor's current or latest [status page incident](#incidents) (within the last day): `monitor` (its name), `status` (`investigating`, `identified`, `monitoring`, `resolved`), `message`, optional `title`. Needs edit access to the app, and Pro |
+| `create_sender` | Makes a new sender for something the agent sets up, like a CI job or a cron script: `name`, optional `description` and `logo_url`. Asks you on your phone first, and only **Approve** makes it. The token comes back once, with the URL to `POST` to, and the sender is connected to the agent. Counts towards your plan's senders |
+| `update_sender` | Changes a connected sender: `name`, `description`, `logo_url` or `remove_logo` straight away; `mute_minutes` (0 unmutes), `quiet_hours` (`start`, `end`, `time_zone`, or `null` to turn them off; Pro) and `paused` only after you approve on your phone. Needs edit access to the sender. Tokens and deleting stay in the app |
 
 `ask`, `notify` and `progress` take an `app` argument when the agent has
-more than one app. The agent sees only the apps you chose.
+more than one sender. The agent sees only the senders you chose, or all of them if you chose All senders.
 <!-- /agents-tools -->
 
 <!-- agents-notes -->
@@ -1082,8 +1127,16 @@ counts. The buttons appear on the notification and in the feed, like
 [action buttons](#action-buttons), except no callback URL is involved: the
 answer goes straight back to the agent.
 
+**How sender approvals work.** `create_sender`, and an `update_sender` that
+mutes, pauses or sets quiet hours, push you a question from pushr with
+**Approve** and **Deny**, and wait the same way: up to `wait_seconds`, then
+the agent keeps waiting by calling the tool again with the `request_id` it
+got. A request lasts an hour and can be used once. A `logo_url` must be a
+public `https` address that answers without a redirect, with a PNG, JPEG,
+WebP or HEIC image of 5 MB or less.
+
 **Plans.** Each `ask`, `notify` and `progress` step is a notification and
-counts toward your monthly limit. An app that's paused on the Free plan
+counts toward your monthly limit. A sender that's paused on the Free plan
 can't send, and the agent is told so.
 <!-- /agents-notes -->
 
@@ -1167,17 +1220,17 @@ Every error body has an `error` string; some also carry a `code` to branch on.
 | 400 | `{ error: "<reason>" }` | `/notify` and adapters | Validation error (missing fields, bad shape). |
 | 401 | `{ error: "Invalid token" }` / `"Missing bearer token"` | `/notify` and adapters | Bad or absent token. |
 | 401 | `{ error: "Invalid signature" }` | Webhook adapters | The provider's signature didn't match the signing secret you set. |
-| 403 | `{ error: "Source app disabled" }` | `/notify` and adapters | Token is valid but the app was disabled. |
-| 403 | `{ error, code: "APP_PAUSED" }` | `/notify` and adapters | pushr cloud only: the app is on hold because the account is on Free with more apps than Free allows. Choose the active app in the iOS app, or upgrade. |
+| 403 | `{ error: "Source app disabled" }` | `/notify` and adapters | Token is valid but the sender was disabled. |
+| 403 | `{ error, code: "APP_PAUSED" }` | `/notify` and adapters | pushr cloud only: the sender is on hold because the account is on Free with more senders than Free allows. Choose the active sender in the iOS app, or upgrade. |
 | 409 | `{ error, code: "IDEMPOTENCY_KEY_REUSED" }` | `/notify` | The `Idempotency-Key` was used with a different payload. |
 | 400 | `{ error, code: "EVERY_REQUIRED" }` | `/heartbeat` | The first ping to a new name didn't say `every`. |
 | 404 | `{ error }` | `/heartbeat` | Not `/heartbeat/<name>`, `/start` or `/fail`, or `DELETE` of a name that doesn't exist. |
 | 403 | `{ error, code: "PRO_REQUIRED" }` | `/heartbeat` | pushr cloud only: a new heartbeat past Free's 3. |
-| 409 | `{ error, code: "HEARTBEAT_LIMIT" }` | `/heartbeat` | Pro's 100, or 50 on one source app, are in use. |
+| 409 | `{ error, code: "HEARTBEAT_LIMIT" }` | `/heartbeat` | Pro's 100, or 50 on one sender, are in use. |
 | 403 | `{ error, code: "PRO_REQUIRED" }` | `/uptime` | pushr cloud only: a second check, or checking more often than every 5 minutes, on Free. |
 | 409 | `{ error, code: "UPTIME_LIMIT" }` | `/uptime` | The account already has 50 uptime checks. |
 | 400 | `{ error }` | `/notify` | A field is over its [limit](#rate-limits-and-quotas), a link uses a forbidden scheme, or `deliverAt` is more than a year away. The message names the field and its limit. |
-| 429 | `{ error, code: "RATE_LIMITED" }` with `Retry-After` | `/notify` and adapters | The source app sent more than 120 pushes in a minute. Wait `Retry-After` seconds. Replays with an `Idempotency-Key` don't count. |
+| 429 | `{ error, code: "RATE_LIMITED" }` with `Retry-After` | `/notify` and adapters | The sender sent more than 120 pushes in a minute. Wait `Retry-After` seconds. Replays with an `Idempotency-Key` don't count. |
 | 429 | `{ error, code: "QUOTA_EXCEEDED", tier, count, limit }` | `/notify` and adapters | pushr cloud only: the monthly push limit is reached. See [Rate limits and quotas](#rate-limits-and-quotas). |
 | 500 | `{ error: "Internal error" }` | `/notify`, `/heartbeat`, `/uptime` and adapters | Something failed on the server. Safe to retry with the same `Idempotency-Key`. |
 <!-- /status-codes -->
@@ -1200,7 +1253,7 @@ curl -X POST "$PUSHR_URL/notify" \
   toward your quota.
 - The same key with a different body is a `409`, because that's a bug in the
   sender, not a retry.
-- Keys are per source app and are remembered for at least 24 hours.
+- Keys are per sender and are remembered for at least 24 hours.
 <!-- /idempotency-cases -->
 
 ---
@@ -1223,11 +1276,11 @@ with Apple is enabled on this server. A self-hosted server answers
 
 ## Tokens and limits
 
-### Source-app token format
+### Sender token format
 
 Tokens always start with `pshr_` followed by a base64url payload. They're
-shown **once** at creation time in the mobile app's **Apps** tab — the
-server only stores the `sha256(token)` hash. Revoking an app invalidates its
+shown **once** at creation time in the mobile app's **Senders** tab — the
+server only stores the `sha256(token)` hash. Revoking a sender invalidates its
 token for good; rotating the token issues a new one and invalidates the old.
 
 `tokenPrefix` (e.g. `pshr_abcd1234`) is safe to display in logs and CI
@@ -1237,10 +1290,10 @@ config; the full token is not.
 
 **Self-hosted:** there are no plans and no push quota. Every account on your
 deployment gets every feature. A few fixed limits remain: 50 uptime checks
-per account, 50 heartbeats per source app, and notification history is kept
+per account, 50 heartbeats per sender, and notification history is kept
 90 days (a daily sweep deletes older pushes).
 
-**Push limits, on both:** each source app can send 120 pushes a minute; past
+**Push limits, on both:** each sender can send 120 pushes a minute; past
 that, `/notify` answers `429` with `code: "RATE_LIMITED"` and a
 `Retry-After` header. `title` is at most 256 characters, `body` 4096, `url`,
 `image`, `appUrl` and action URLs 2048, an action's `label` and `id` 64, and
@@ -1249,8 +1302,8 @@ and `open_url` actions may use any app scheme (`myapp://…`) but never
 `javascript:`, `data:`, `file:` or `vbscript:`. Provider webhooks
 (`/hooks/*`) have over-long titles and bodies shortened instead of refused.
 
-**Logos,** for an app or a status page, are PNG, JPEG, WebP or HEIC images up
-to 5 MB. An upload that isn't attached to an app or page within a day is
+**Logos,** for a sender or a status page, are PNG, JPEG, WebP or HEIC images up
+to 5 MB. An upload that isn't attached to a sender or page within a day is
 deleted.
 
 **Signing in, on both:** after 10 wrong passwords for one email address within
@@ -1264,9 +1317,9 @@ and Sign in with Apple still work, and signing in before the limit starts the co
 | | Free | Pro |
 | --- | --- | --- |
 | Pushes per month | 1,000 | 10,000 |
-| Source apps | 1 | Unlimited |
+| Senders | 1 | Unlimited |
 | History | 7 days | 90 days |
-| People per shared app | 1 | Unlimited |
+| People per shared sender | 1 | Unlimited |
 | Quiet hours, Slack and Discord forwarding | No | Yes |
 | Uptime checks | 1, every 5 minutes | 50, every minute |
 | Heartbeats | 3 | 100 |
@@ -1293,9 +1346,9 @@ The count resets at the start of each month (UTC). Replays with an
 
 ## Migrating from other apps
 
-Every guide below ends the same way: create a source app in the iPhone app
-(**Apps → +**), copy its token, and send JSON to `POST /notify` with
-`Authorization: Bearer $PUSHR_TOKEN`. A source app plays the part of a
+Every guide below ends the same way: create a sender in the iPhone app
+(**Senders → +**), copy its token, and send JSON to `POST /notify` with
+`Authorization: Bearer $PUSHR_TOKEN`. A sender plays the part of a
 Pushover application, an ntfy topic, a Gotify app or a Hark service: give each
 sender its own, with its own name, logo and colour.
 
@@ -1326,8 +1379,8 @@ curl -X POST "$PUSHR_URL/notify" \
 
 | Pushover | pushr |
 | -------- | ----- |
-| `token` (application) | The source app's token, as a bearer header |
-| `user` / group key | Not needed: a push reaches everyone the source app is [shared](#post-notify) with |
+| `token` (application) | The sender's token, as a bearer header |
+| `user` / group key | Not needed: a push reaches everyone the sender is [shared](#post-notify) with |
 | `title`, `message` | `title`, `body` |
 | `url`, `url_title` | `url`, or an `open_url` [action](#action-buttons) with your own label |
 | `priority` `-2` / `-1` / `0` / `1` | `1` / `3` / `5` / `8` (see [Priority and interruption](#priority-and-interruption)) |
@@ -1357,7 +1410,7 @@ curl -X POST "$PUSHR_URL/notify" \
 
 | ntfy | pushr |
 | ---- | ----- |
-| Topic in the URL | A source app; its token replaces the topic name and any `tk_` access token |
+| Topic in the URL | A sender; its token replaces the topic name and any `tk_` access token |
 | Request body (the message) | `body` |
 | `Title` | `title` (required) |
 | `Priority` `1` min / `2` low / `3` default / `4` high / `5` max | `1` / `3` / `5` / `8` / `10` |
@@ -1395,7 +1448,7 @@ curl -X POST "$PUSHR_URL/notify" \
 
 | Gotify | pushr |
 | ------ | ----- |
-| App token | Source app token, as a bearer header |
+| App token | Sender token, as a bearer header |
 | `title`, `message` | `title` (required), `message` (or `body`) |
 | `priority` `1`–`10` | The same scale |
 | `priority` `0` | Rejected: send `1`, or leave `priority` out |
@@ -1411,7 +1464,7 @@ pushr delivers to the iPhone app itself.
 
 <!-- migrate-hark -->
 Hark and pushr are both webhook-to-iPhone services, so most fields carry
-straight over. A Hark service is a pushr source app, and the secret webhook
+straight over. A Hark service is a pushr sender, and the secret webhook
 URL becomes `POST /notify` with a bearer token.
 
 ```bash
@@ -1428,17 +1481,17 @@ curl -X POST "$PUSHR_URL/notify" \
 
 | Hark | pushr |
 | ---- | ----- |
-| Webhook URL (`/hooks/whk_…`) | `POST /notify` with the source app's token |
+| Webhook URL (`/hooks/whk_…`) | `POST /notify` with the sender's token |
 | `body`, `title`, `url` | The same; `title` is required |
-| `imageUrl` (sender avatar) | The source app's logo, set once in the app. `image` is a picture attached to one push |
-| `project` | One source app per project |
+| `imageUrl` (sender avatar) | The sender's logo, set once in the app. `image` is a picture attached to one push |
+| `project` | One sender per project |
 | `Idempotency-Key` header | The same header, see [Retries and `Idempotency-Key`](#retries-and-idempotency-key) |
 | `response` `approval` / `yes_no` | Two `callback` [actions](#action-buttons), the risky one `destructive` |
 | `response` `text` | A `reply` action |
 | `callback.url` with `callback.token` | Each action's `callbackUrl`; put the token in the URL, since callbacks are unsigned |
 | Reading or cancelling a response | Not available over HTTP; agents wait for answers with [`ask`](#connect-ai-agents) |
 | Withdrawing a notification | Send a newer one with the same [`replaceKey`](#replace-keys) |
-| `deviceIds` | Chosen on the phone instead of per push: each person switches delivery off for any of their devices in **Settings → Devices**, and a source app can be muted or given quiet hours |
+| `deviceIds` | Chosen on the phone instead of per push: each person switches delivery off for any of their devices in **Settings → Devices**, and a sender can be muted or given quiet hours |
 | `bodyFormat` Markdown, `summary` | Not available |
 
 Live Activities are a field on `/notify` rather than their own endpoints.
@@ -1797,7 +1850,7 @@ After 20 wrong codes in 15 minutes, `/pair` answers further wrong codes with
 **The server's owner** is any account `seed:createAdmin` made; run it again
 with an existing account's email to make that account an owner too. On a
 server set up before owners were recorded, the first account is the owner.
-Anyone on the server can share an app with someone who already has an
+Anyone on the server can share a sender with someone who already has an
 account, but only the owner's invites let someone **new** sign up without a
 code.
 
@@ -1816,7 +1869,7 @@ bunx convex run maintenance:resetAuthKeys
 
 ### 5. Send a push
 
-Create a source app in the **Apps** tab and copy its token, then:
+Create a sender in the **Senders** tab and copy its token, then:
 
 <!-- host:cloud -->
 ```bash

@@ -11,6 +11,7 @@ import {
 } from './_generated/server';
 import { internal } from './_generated/api';
 import { requireAuth } from './lib/auth';
+import { requireWithinLimit } from './lib/limits';
 import { getSourceAppRole, listAccessibleSourceApps } from './lib/sharing';
 import { publicAction, type NotifAction } from './lib/actionsLayout';
 import { touchLastUsed } from './lib/lastUsed';
@@ -19,6 +20,7 @@ import { UNREAD_CAP, countUnreadEntries } from './lib/unread';
 import { deleteNotificationCascade } from './lib/notificationCascade';
 import { hideFromMember, inMemberFeed } from './lib/hiddenNotifications';
 import type { Doc, Id } from './_generated/dataModel';
+import { PUSHR_LOGO_URL } from './lib/pushrSender';
 
 /**
  * Decorate raw notification rows with their source app's display fields.
@@ -49,7 +51,7 @@ async function withSourceApp(
       ...r,
       actions: r.actions ? (r.actions as NotifAction[]).map(publicAction) : r.actions,
       sourceAppName: app?.name ?? 'unknown',
-      sourceAppLogoUrl: app?.logoStorageId ? (logoUrlCache.get(app.logoStorageId) ?? null) : null,
+      sourceAppLogoUrl: app?.system ? PUSHR_LOGO_URL : app?.logoStorageId ? (logoUrlCache.get(app.logoStorageId) ?? null) : null,
       sourceAppLogoColor: app?.logoColor ?? null,
       /** Whether the caller may run its callbacks and replies; links are always open. */
       canAct: actable.has(r.sourceAppId)
@@ -240,26 +242,50 @@ export const markAllRead = mutation({
   args: { sourceAppId: v.optional(v.id('sourceApps')) },
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx);
-    const all = await listAccessibleSourceApps(ctx, userId);
-    const accessible = args.sourceAppId
-      ? all.filter(({ app }) => app._id === args.sourceAppId)
-      : all;
-    const now = Date.now();
-    let total = 0;
-    for (const { app } of accessible) {
-      const unread = await ctx.db
-        .query('notifications')
-        .withIndex('by_sourceApp_read', (q) => q.eq('sourceAppId', app._id).eq('readAt', undefined))
-        .filter((q) => q.neq(q.field('pending'), true))
-        .take(500);
-      for (const n of unread) {
-        await ctx.db.patch(n._id, { readAt: now });
-      }
-      total += unread.length;
-    }
-    return total;
+    return await markReadBatch(ctx, userId, args.sourceAppId, Date.now());
   }
 });
+
+export const markAllReadContinue = internalMutation({
+  args: { userId: v.string(), sourceAppId: v.optional(v.id('sourceApps')), now: v.number() },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    await markReadBatch(ctx, args.userId, args.sourceAppId, args.now);
+    return null;
+  }
+});
+
+/** Writes per transaction, well under Convex's limit; the rest is scheduled. */
+const MARK_READ_BATCH = 1000;
+
+async function markReadBatch(
+  ctx: MutationCtx,
+  userId: string,
+  sourceAppId: Id<'sourceApps'> | undefined,
+  now: number
+): Promise<number> {
+  const all = await listAccessibleSourceApps(ctx, userId);
+  const accessible = sourceAppId ? all.filter(({ app }) => app._id === sourceAppId) : all;
+  let total = 0;
+  for (const { app } of accessible) {
+    const unread = await ctx.db
+      .query('notifications')
+      .withIndex('by_sourceApp_read', (q) => q.eq('sourceAppId', app._id).eq('readAt', undefined))
+      .filter((q) => q.neq(q.field('pending'), true))
+      .take(MARK_READ_BATCH - total);
+    for (const n of unread) await ctx.db.patch(n._id, { readAt: now });
+    total += unread.length;
+    if (total >= MARK_READ_BATCH) {
+      await ctx.scheduler.runAfter(0, internal.notifications.markAllReadContinue, {
+        userId,
+        sourceAppId,
+        now
+      });
+      break;
+    }
+  }
+  return total;
+}
 
 
 export const deleteOne = mutation({
@@ -303,6 +329,8 @@ const CLEAR_BATCH = 200;
 
 /** One bounded batch of `clearAll`; returns how many notifications it deleted. */
 async function clearBatch(ctx: MutationCtx, ownerId: string, sourceAppId?: Id<'sourceApps'>) {
+  // Someone else's app is cleared by clearSharedApps; scanning it here would read its whole history.
+  if (sourceAppId && (await ctx.db.get(sourceAppId))?.ownerId !== ownerId) return 0;
   const batch = sourceAppId
     ? await ctx.db
         .query('notifications')
@@ -447,9 +475,10 @@ export const sendTest = mutation({
     }
     const app = access.app;
     if (!app.enabled) {
-      throw new ConvexError('Source app is disabled — re-enable it first');
+      throw new ConvexError('Sender is disabled — re-enable it first');
     }
 
+    await requireWithinLimit(ctx, 'testPush', userId);
     await touchLastUsed(ctx, app);
 
     const notificationId = await ctx.db.insert('notifications', {

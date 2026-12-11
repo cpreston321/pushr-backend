@@ -9,6 +9,7 @@ import {
 } from './_generated/server';
 import { internal } from './_generated/api';
 import { requireAuth } from './lib/auth';
+import { requireWithinLimit } from './lib/limits';
 import { getSourceAppRole } from './lib/sharing';
 import { resolveActionIdentifier, type NotifAction } from './lib/actionsLayout';
 import type { Id, Doc } from './_generated/dataModel';
@@ -87,11 +88,13 @@ export const invoke = action({
     }
     const act = resolved.action;
     if (act.kind !== 'open_url' && !resolved.canAct) {
-      throw new ConvexError("The app's owner turned off responding for you");
+      throw new ConvexError("The sender's owner turned off responding for you");
     }
     if (args.reply !== undefined && args.reply.length > MAX_REPLY_CHARS) {
       throw new ConvexError(`Replies are limited to ${MAX_REPLY_CHARS} characters`);
     }
+
+    await requireWithinLimit(ctx, 'runAction', resolved.callerId);
 
     // Claim the action under the user who took it — for shared apps this is the
     // member, not the source-app's bill-payer. The claim is what makes a

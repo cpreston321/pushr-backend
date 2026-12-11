@@ -3,7 +3,9 @@ import { mutation, internalMutation, type MutationCtx } from './_generated/serve
 import { deleteInviteLinks } from './lib/sharing';
 import { components, internal } from './_generated/api';
 import { requireAuthIdentity } from './lib/auth';
+import { forgetUserPhoto } from './profilePhoto';
 import { purgeAppSecrets } from './sourceApps';
+import { forgetNudges } from './lib/nudges';
 
 const BATCH_SIZE = 100;
 
@@ -45,6 +47,8 @@ async function wipeAccountData(ctx: MutationCtx, userId: string, email: string |
 }
 
 async function deleteAuthUser(ctx: MutationCtx, userId: string) {
+  await forgetUserPhoto(ctx, userId);
+  await forgetNudges(ctx, userId);
   for (const model of ['session', 'account'] as const) {
     await ctx.runMutation(components.betterAuth.adapter.deleteMany, {
       input: { model, where: [{ field: 'userId', value: userId }] },
@@ -54,6 +58,30 @@ async function deleteAuthUser(ctx: MutationCtx, userId: string) {
   await ctx.runMutation(components.betterAuth.adapter.deleteOne, {
     input: { model: 'user', where: [{ field: '_id', value: userId }] }
   });
+  await handOverServer(ctx, userId);
+}
+
+/**
+ * Only a self-hosted server's owners can let new people in (lib/owners.ts), so
+ * when the last one deletes their account the oldest remaining account takes
+ * over, rather than leaving a server nobody can invite to. Owner rows exist
+ * only on self-hosted servers (seed.ts), so pushr cloud never gets here.
+ */
+async function handOverServer(ctx: MutationCtx, userId: string) {
+  const row = await ctx.db
+    .query('serverOwners')
+    .withIndex('by_user', (q) => q.eq('userId', userId))
+    .unique();
+  if (!row) return;
+  await ctx.db.delete(row._id);
+  if (await ctx.db.query('serverOwners').first()) return;
+  const oldest = await ctx.runQuery(components.betterAuth.adapter.findMany, {
+    model: 'user',
+    sortBy: { field: 'createdAt', direction: 'asc' },
+    paginationOpts: { cursor: null, numItems: 1 }
+  });
+  const next = oldest.page[0] as { _id: string } | undefined;
+  if (next) await ctx.db.insert('serverOwners', { userId: String(next._id) });
 }
 
 /**
@@ -150,6 +178,13 @@ export const sweepUserData = internalMutation({
     for (const m of memberships) await ctx.db.delete(m._id);
     workDone += memberships.length;
 
+    const mutes = await ctx.db
+      .query('sourceAppMutes')
+      .withIndex('by_user', (q) => q.eq('userId', userId))
+      .take(BATCH_SIZE);
+    for (const m of mutes) await ctx.db.delete(m._id);
+    workDone += mutes.length;
+
     const hides = await ctx.db
       .query('hiddenNotifications')
       .withIndex('by_user_notification', (q) => q.eq('userId', userId))
@@ -175,6 +210,13 @@ export const sweepUserData = internalMutation({
       .take(BATCH_SIZE);
     for (const p of prefs) await ctx.db.delete(p._id);
     workDone += prefs.length;
+
+    const layouts = await ctx.db
+      .query('appLayouts')
+      .withIndex('by_user', (q) => q.eq('userId', userId))
+      .take(BATCH_SIZE);
+    for (const l of layouts) await ctx.db.delete(l._id);
+    workDone += layouts.length;
 
 
     if (workDone > 0) {

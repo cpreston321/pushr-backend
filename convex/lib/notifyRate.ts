@@ -46,7 +46,7 @@ export async function chargeNotifyRate(ctx: MutationCtx, app: Doc<'sourceApps'>,
   }
   throw new ConvexError({
     code: 'RATE_LIMITED',
-    message: `Too many pushes from this app: the limit is ${NOTIFY_RATE_LIMIT} per minute.`,
+    message: `Too many pushes from this sender: the limit is ${NOTIFY_RATE_LIMIT} per minute.`,
     retryAfterSec: Math.max(1, Math.ceil((windowStart + WINDOW_MS - now) / 1000))
   });
 }

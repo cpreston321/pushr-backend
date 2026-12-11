@@ -60,7 +60,7 @@ export const setOnCall = mutation({
       .withIndex('by_app', (q) => q.eq('sourceAppId', app._id))
       .collect();
     const allowed = new Set([app.ownerId, ...members.filter((m) => m.acceptedAt).map((m) => m.userId)]);
-    if (args.userIds.some((id) => !allowed.has(id))) throw new ConvexError('Everyone on call must be on this app.');
+    if (args.userIds.some((id) => !allowed.has(id))) throw new ConvexError('Everyone on call must get this sender’s pushes.');
 
     const sameRotation =
       app.onCall?.rotation === args.rotation && app.onCall.userIds.join() === args.userIds.join();

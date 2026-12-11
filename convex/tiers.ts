@@ -30,8 +30,10 @@ export const getMyPlan = query({
       statusPageLimit: null as number | null,
       teamAlerts: true as boolean,
       proUntil: null,
+      founder: false as boolean,
       activeSourceAppIds: null,
-      canSwitchActiveAt: null
+      canSwitchActiveAt: null,
+      needsActiveChoice: false
     };
   }
 });

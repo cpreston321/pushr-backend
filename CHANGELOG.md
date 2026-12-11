@@ -13,6 +13,53 @@ bun install
 bun run deploy
 ```
 
+## 1.2.0
+
+Brings the backend up to the newest pushr app: groups, This week, profile
+photos, recent requests and pushr's own notices. Older apps keep working, and
+each new screen shows only on servers that list its feature in `/healthz`.
+
+`bun run deploy` installs the new rate-limiter component; there's nothing to
+set.
+
+### Added
+
+- **Groups and order for senders** (`appLayout`). Each person's groups and
+  sort are saved on the server, cover shared senders and sync between the app
+  and the dashboard.
+- **This week** (`week`): the last seven days as a story in the app.
+- **Profile photos** (`profilePhoto`), chosen in the app or dashboard, redrawn
+  at 512px without location data, and deleted when replaced, removed or with
+  the account. A Google sign-in's photo is used until someone picks one.
+  Clients can no longer set an image address themselves.
+- **Recent requests** (`requestLog`): the last 50 requests to each sender's
+  `/notify` and `/hooks/*` address, delivered or not, with what was sent (the
+  token hidden) and why it didn't become a push.
+- **`/hooks/custom`** (`customHook`) for anything without its own adapter.
+  The title and body come from the address (`&title=Order {{name}}`), else
+  from the usual fields, else the push lists what arrived.
+- **pushr's own notices** (`pushrNotices`). A built-in pushr sender tells the
+  owner when a sender that pushed regularly goes quiet, once a day at most
+  (cron at 14:00 UTC). Settings → From pushr turns it off.
+- **Clearing read pushes** (`readCleanup`): delete read pushes after a set
+  number of days, or `smart` (routine ones after a day). Swept four times a
+  day.
+- **Muting a shared sender for yourself** (`personalMute`), **a sender's
+  week of activity and details** (`appActivity`, `appDetail`), and hiding the
+  badge on a status page (`statusBadge`).
+- **Rate limits** on what costs something outside the database: requests to
+  other servers, pushes and emails to other people, and stored files. Sized so
+  nobody using the app meets one.
+
+### Changed
+
+- Uploaded logos on a plain background are re-padded so they sit inside the
+  round avatar.
+- Deleting an account hands the server to the oldest remaining account when
+  its last owner leaves, and deletes a monitor's incidents past the first 500.
+- Sign-up from an invite keeps the invite.
+- The docs and emails say "sender" rather than "source app".
+
 ## 1.1.0
 
 pushr's Android app is out. Update your server to 1.1.0 before people on it

@@ -3,6 +3,7 @@ import { requireLogoBlob } from './lib/logoBlob';
 import { internalMutation, internalQuery, mutation, query, type MutationCtx, type QueryCtx } from './_generated/server';
 import { internal } from './_generated/api';
 import { requireAuth } from './lib/auth';
+import { requireWithinLimit } from './lib/limits';
 import type { Doc, Id } from './_generated/dataModel';
 import { appLocked, listAccessibleSourceApps, requireSourceAppRole } from './lib/sharing';
 import { deleteIncidentUpdates } from './lib/monitorCleanup';
@@ -120,7 +121,8 @@ export const save = mutation({
     theme: v.optional(themeValidator),
     websiteUrl: v.optional(v.string()),
     description: v.optional(v.string()),
-    announcement: v.optional(v.object({ text: v.string(), tone: toneValidator }))
+    announcement: v.optional(v.object({ text: v.string(), tone: toneValidator })),
+    hideBadge: v.optional(v.boolean())
   },
   returns: v.id('statusPages'),
   handler: async (ctx, args) => {
@@ -139,7 +141,7 @@ export const save = mutation({
       const row = await getMonitor(ctx, m.kind, m.id);
       // One deleted since the editor loaded just drops off the page.
       if (!row) continue;
-      if (row.sourceAppId !== app._id) throw new ConvexError('A status page can only show this app’s monitors.');
+      if (row.sourceAppId !== app._id) throw new ConvexError('A status page can only show this sender’s monitors.');
       kept.push(m);
       if (m.label !== undefined && m.label.length > 60) throw new ConvexError('A label is at most 60 characters.');
       if (m.group !== undefined && m.group.length > GROUP_MAX) throw new ConvexError(`A group name is at most ${GROUP_MAX} characters.`);
@@ -163,6 +165,7 @@ export const save = mutation({
       .unique();
     if (taken && taken._id !== args.id) throw new ConvexError('That address is taken.');
 
+    await requireWithinLimit(ctx, 'saveStatusPage', userId);
     const existing = args.id ? await ctx.db.get(args.id) : null;
     if (args.id && (!existing || existing.sourceAppId !== app._id)) throw new ConvexError('Status page not found');
     // Fixed once made: links, embeds and bookmarks to the old address would break.
@@ -193,6 +196,7 @@ export const save = mutation({
       websiteUrl,
       description,
       announcement,
+      ...(args.hideBadge !== undefined ? { hideBadge: args.hideBadge } : {}),
       ...(args.logoStorageId !== undefined ? { logoStorageId: args.logoStorageId ?? undefined, logoShape: undefined } : {})
     };
     if (existing) {
@@ -436,6 +440,7 @@ export const publicView = internalQuery({
       theme: page.theme ?? 'auto',
       websiteUrl: page.websiteUrl ?? null,
       announcement: page.announcement ?? null,
+      badge: !page.hideBadge,
       overall: down === 0 ? 'operational' : down === monitors.length ? 'outage' : 'degraded',
       updatedAt: now,
       monitors,

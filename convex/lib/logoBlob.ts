@@ -19,14 +19,14 @@ export function isLogoBlob(blob: { contentType?: string; size: number }): boolea
 
 /**
  * Refuses an uploaded blob that isn't a plausible logo, or that already
- * belongs to another app or status page. A refused upload is left for
+ * belongs to another app, status page or person. A refused upload is left for
  * `cleanup.sweepStorage`: deleting it here would roll back with the throw.
  */
 export async function requireLogoBlob(
   ctx: MutationCtx,
   storageId: Id<'_storage'>,
   /** The row this blob may already belong to. */
-  self: { sourceApp?: Id<'sourceApps'>; statusPage?: Id<'statusPages'> } = {}
+  self: { sourceApp?: Id<'sourceApps'>; statusPage?: Id<'statusPages'>; userPhoto?: Id<'userPhotos'>; label?: string } = {}
 ): Promise<void> {
   const blob = await ctx.db.system.get(storageId);
   if (!blob) throw new ConvexError('That upload expired. Pick the image again.');
@@ -39,11 +39,19 @@ export async function requireLogoBlob(
     .query('statusPages')
     .withIndex('by_logo', (q) => q.eq('logoStorageId', storageId))
     .take(2);
-  if (apps.some((a) => a._id !== self.sourceApp) || pages.some((p) => p._id !== self.statusPage)) {
+  const photos = await ctx.db
+    .query('userPhotos')
+    .withIndex('by_storage', (q) => q.eq('storageId', storageId))
+    .take(2);
+  if (
+    apps.some((a) => a._id !== self.sourceApp) ||
+    pages.some((p) => p._id !== self.statusPage) ||
+    photos.some((p) => p._id !== self.userPhoto)
+  ) {
     throw new ConvexError('That image is already in use. Upload it again.');
   }
 
   if (!isLogoBlob(blob)) {
-    throw new ConvexError('Logos must be a PNG, JPEG, WebP or HEIC image up to 5 MB.');
+    throw new ConvexError(`${self.label ?? 'Logos'} must be a PNG, JPEG, WebP or HEIC image up to 5 MB.`);
   }
 }

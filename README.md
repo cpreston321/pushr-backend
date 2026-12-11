@@ -45,7 +45,7 @@ it, and every push lands in one calm feed, with no plans or push quotas.
 ## Why self-host
 
 - **Your data stays yours.** Notifications, tokens and accounts live in a Convex deployment you own.
-- **No quotas.** Unlimited pushes, source apps and sharing, and every Pro feature on for every account. History
+- **No quotas.** Unlimited pushes, senders and sharing, and every Pro feature on for every account. History
   is kept 90 days; monitors have [a few fixed limits](./API.md#rate-limits-and-quotas).
 - **One command to update.** Pull, then `bun run push`. Convex migrates the schema with the functions.
 - **The same app.** Use the pushr app from the App Store. Settings → Server switches it to your deployment.
@@ -73,7 +73,7 @@ flowchart LR
 | **Scheduled delivery**  | `deliverAt` sends a push later.                                                       |
 | **Safe retries**        | `Idempotency-Key` makes a retried request return the original push instead of a new one. |
 | **Webhook adapters**    | GitHub, Sentry and Grafana, with signature checks, in one file each.                  |
-| **Sharing**             | Invite people to a source app as viewers or editors.                                  |
+| **Sharing**             | Invite people to a sender as viewers or editors.                                  |
 | **Delivery tracking**   | Per-device status from Expo receipts, plus automatic cleanup of dead devices.          |
 | **Accounts**            | Better Auth: email and password, password reset, email confirmation, Sign in with Apple (off unless you enable it). |
 
@@ -114,10 +114,10 @@ bunx convex run pairing:createCode    # → { "code": "P4QM-2B2V", "expiresInMin
 
 Tap **Save & sign out**. The app switches to your server right away; sign in with the account from step 3.
 Codes prove you own the server: each one works once, for 15 minutes, and lets one new account sign up.
-This first account owns the server: to bring someone else in, share an app with them (below), and your invite lets
+This first account owns the server: to bring someone else in, share a sender with them (below), and your invite lets
 them sign up without a code.
 
-**5. Send a push.** Create a source app in the **Apps** tab, copy its token (it's shown once), then:
+**5. Send a push.** Create a sender in the **Senders** tab, copy its token (it's shown once), then:
 
 ```bash
 export PUSHR_URL=https://<your-deployment>.convex.site PUSHR_TOKEN=pshr_…
@@ -208,9 +208,9 @@ set its variables with `bunx convex env set --prod …`, create your account wit
 `bunx convex run --prod seed:createAdmin …`, and point the app at its URLs from the Convex dashboard. Then
 update with `bun run deploy`.
 
-## Sharing apps with other people
+## Sharing senders with other people
 
-In an app's details, **Share → Invite someone** sends an invite to an email address. What happens next:
+In a sender's details, **Share → Invite someone** sends an invite to an email address. What happens next:
 
 - **They already have an account on your server:** their devices get a push with an **Accept** button.
 - **They don't:** they get an email (with Resend set up), or you send the link from **Share link**. Opening it on
@@ -233,7 +233,7 @@ Things to know:
 - **Live Activities are cloud-only.** Starting and updating them needs the APNs key of the team that publishes
   the iPhone app. A push with `liveActivity` is still accepted and arrives as a normal push. Everything else works
   the same.
-- **A few fixed limits.** 50 uptime checks per account, 50 heartbeats per source app, and 90 days of history.
+- **A few fixed limits.** 50 uptime checks per account, 50 heartbeats per sender, and 90 days of history.
   There's no push quota.
 - **No plans.** Pro features are on for every account on your deployment.
 - **The web dashboard works with your server.** At [app.pushr.sh](https://app.pushr.sh), choose **Change server**,
@@ -260,7 +260,7 @@ Adding a webhook provider is one file in `convex/hooks/` that turns the provider
 ## Security
 
 Found a vulnerability? Email [support@pushr.sh](mailto:support@pushr.sh) instead of opening a public issue.
-Source-app tokens and connection codes are stored as SHA-256 hashes, new accounts need a connection code from
+Sender tokens and connection codes are stored as SHA-256 hashes, new accounts need a connection code from
 the owner, action callbacks must be public `https` URLs, and webhook adapters verify provider signatures when a
 secret is set.
 
@@ -273,6 +273,11 @@ npx skills add cpreston321/pushr-backend
 ```
 
 See [skills/](skills/README.md). The docs are also available for LLM tools at [pushr.sh/llms.txt](https://pushr.sh/llms.txt).
+
+## Support pushr
+
+Self-hosting is free. If pushr is useful to you, you can
+[sponsor it on GitHub](https://github.com/sponsors/cpreston321), monthly or one-time, or star this repo.
 
 ## License
 

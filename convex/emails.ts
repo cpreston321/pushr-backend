@@ -21,7 +21,8 @@ export const send = internalAction({
     subject: v.optional(v.string()),
     html: v.optional(v.string()),
     text: v.optional(v.string()),
-    replyTo: v.optional(v.string())
+    replyTo: v.optional(v.string()),
+    unsubscribeUrl: v.optional(v.string())
   },
   handler: async (_ctx, email) => {
     if (email.html !== undefined && email.subject !== undefined) {
@@ -32,7 +33,14 @@ export const send = internalAction({
     if (!entry) throw new Error(`Unknown email template "${email.template}"`);
     const props = email.props as object;
     const html = await render(createElement(entry.component, props));
-    await sendEmail({ to: email.to, subject: entry.subject(props), html, text: entry.text(props), replyTo: email.replyTo });
+    await sendEmail({
+      to: email.to,
+      subject: entry.subject(props),
+      html,
+      text: entry.text(props),
+      replyTo: email.replyTo,
+      unsubscribeUrl: email.unsubscribeUrl
+    });
   }
 });
 

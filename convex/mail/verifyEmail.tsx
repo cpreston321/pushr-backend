@@ -13,7 +13,7 @@ export default function VerifyEmailEmail({ url, to }: VerifyEmailProps) {
       heading="Confirm your email"
       preview="Confirm your email to accept invites and recover your account."
       hero={<NoticeMark icon="verify-email" label="Account" tone={C.ok} />}
-      body="Confirming lets you accept invites to shared apps and recover your account if you forget your password."
+      body="Confirming lets you accept invites to shared senders and recover your account if you forget your password."
       details={<Facts rows={[...(to ? [['Email', to] as [string, string]] : []), ['Link expires', 'In 1 hour']]} />}
       cta={{ label: 'Confirm email', url }}
       footnote="If you didn't create a pushr account, ignore this email."

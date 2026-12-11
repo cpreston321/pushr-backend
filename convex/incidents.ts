@@ -2,6 +2,7 @@ import { v, ConvexError } from 'convex/values';
 import { internalMutation, mutation, type MutationCtx, type QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { requireAuth } from './lib/auth';
+import { deleteIncidents } from './lib/monitorCleanup';
 import { getSourceAppRole, requireSourceAppRole } from './lib/sharing';
 
 /**
@@ -99,7 +100,7 @@ export const postUpdateFromAgent = internalMutation({
       await addUpdate(ctx, incident, args.userId, args);
       return { monitor: found.name, startedAt: incident.startedAt, ongoing: incident.endedAt === undefined };
     }
-    throw new ConvexError(`No monitor named “${name}” in the apps this agent can write to.`);
+    throw new ConvexError(`No monitor named “${name}” in the senders this agent can write to.`);
   }
 });
 
@@ -158,3 +159,13 @@ export async function updatesOf(ctx: QueryCtx, incidentId: Id<'monitorIncidents'
     .take(UPDATES_MAX);
   return rows.map((u) => ({ _id: u._id, status: u.status, body: u.body, at: u.at }));
 }
+
+/** The rest of a deleted monitor's incidents, a batch at a time (lib/monitorCleanup.ts). */
+export const sweepMonitorIncidents = internalMutation({
+  args: { kind: v.union(v.literal('heartbeat'), v.literal('uptime')), id: v.string() },
+  returns: v.null(),
+  handler: async (ctx, { kind, id }) => {
+    await deleteIncidents(ctx, kind, id);
+    return null;
+  }
+});

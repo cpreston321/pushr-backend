@@ -9,6 +9,7 @@ npx skills add cpreston321/pushr-backend
 
 | Skill | Use it for |
 | ----- | ---------- |
+| [`pushr-plan`](pushr-plan/SKILL.md) | Start here: reads your codebase, finds the events worth a push, picks the right pushr feature for each, and offers to build the ones you choose |
 | [`pushr-notify`](pushr-notify/SKILL.md) | Sending a push from any language, script, CI job or cron: setup, fields, priority, retries, errors |
 | [`pushr-actions`](pushr-actions/SKILL.md) | Buttons and replies on a notification, and the HTTPS endpoint that receives the taps |
 | [`pushr-live-activities`](pushr-live-activities/SKILL.md) | Live progress on the Lock Screen and Dynamic Island (an ongoing notification on Android) for long-running jobs |

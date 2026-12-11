@@ -120,7 +120,8 @@ export const ingest = internalMutation({
             .withIndex('by_tokenHash', (q) => q.eq('tokenHash', tokenHash))
             .first()
         : null;
-    if (!app || app.revokedAt) {
+    // pushr's own sender takes nothing from outside: its notices are written directly (lib/pushrSender).
+    if (!app || app.revokedAt || app.system) {
       throw new ConvexError({ code: 'INVALID_TOKEN', message: 'Invalid or revoked token' });
     }
     if (!app.enabled) {

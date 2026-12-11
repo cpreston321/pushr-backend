@@ -1,6 +1,6 @@
 {
   "name": "pushr-backend",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": false,
   "license": "MIT",
   "type": "module",
@@ -14,6 +14,7 @@
   },
   "dependencies": {
     "@convex-dev/better-auth": "^0.12.5",
+    "@convex-dev/rate-limiter": "0.3.2",
     "@convex-dev/workpool": "^0.4.10",
     "@react-email/components": "^1.0.12",
     "@react-email/render": "^2.1.0",

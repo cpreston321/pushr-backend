@@ -10,7 +10,15 @@
  */
 
 /** A rendered email, ready for Resend. */
-export type RenderedEmail = { to: string; subject: string; html: string; text: string; replyTo?: string };
+export type RenderedEmail = {
+  to: string;
+  subject: string;
+  html: string;
+  text: string;
+  replyTo?: string;
+  /** For emails people can opt out of: mail clients offer it as a one-click Unsubscribe (RFC 8058). */
+  unsubscribeUrl?: string;
+};
 
 export async function sendEmail(email: RenderedEmail): Promise<void> {
   const key = process.env.RESEND_API_KEY;
@@ -27,7 +35,10 @@ export async function sendEmail(email: RenderedEmail): Promise<void> {
       ...(email.replyTo ? { reply_to: email.replyTo } : {}),
       subject: email.subject,
       html: email.html,
-      text: email.text
+      text: email.text,
+      ...(email.unsubscribeUrl
+        ? { headers: { 'List-Unsubscribe': `<${email.unsubscribeUrl}>`, 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' } }
+        : {})
     })
   });
   if (!res.ok) {

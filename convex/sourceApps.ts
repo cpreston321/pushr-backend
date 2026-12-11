@@ -1,18 +1,24 @@
 import { v, ConvexError } from 'convex/values';
-import { query, mutation, internalMutation, type MutationCtx } from './_generated/server';
+import { query, mutation, internalMutation, type MutationCtx, type QueryCtx } from './_generated/server';
 import { internal } from './_generated/api';
 import { requireAuth } from './lib/auth';
+import { addProviders, arrivals, countIn, deletedSince, sumOf } from './lib/deletedPushes';
+import { requireWithinLimit } from './lib/limits';
 import {
   appLocked,
+  lockedSourceAppId,
   deleteInviteLinks,
   getSourceAppRole,
   listAccessibleSourceApps,
+  personName,
   requireSourceAppRole
 } from './lib/sharing';
 import { generateToken, hashToken, tokenDisplayPrefix } from './lib/tokens';
-import type { Doc } from './_generated/dataModel';
+import type { Doc, Id } from './_generated/dataModel';
 import { deleteIncidents } from './lib/monitorCleanup';
 import { requireLogoBlob } from './lib/logoBlob';
+import { myMute } from './lib/mutes';
+import { findPushrSender, senderLogoUrl } from './lib/pushrSender';
 
 /**
  * Decorate a source-app document for the mobile UI: resolve the logo URL,
@@ -26,13 +32,15 @@ async function decorateApp(
   role: 'owner' | 'editor' | 'viewer',
   userId: string,
   /** Shared across a list, so the owner's plan is read once. */
-  isPaused?: (app: Doc<'sourceApps'>) => Promise<boolean>
+  isPaused?: (app: Doc<'sourceApps'>) => Promise<boolean>,
+  /** Shared across a list, so what's the same for every app is read once. */
+  memo?: ListMemo
 ) {
   // Why pushes from this app aren't reaching the caller: the owner has more
   // apps than their plan sends from, or more members than it has seats.
   let paused: 'app' | 'seat' | null = null;
-  const logoUrl = app.logoStorageId ? await ctx.storage.getUrl(app.logoStorageId) : null;
-  const locked = await appLocked(ctx, app._id);
+  const logoUrl = await senderLogoUrl(ctx, app);
+  const locked = !!app.system || (memo ? (await memo.locked) === app._id : await appLocked(ctx, app._id));
   const webhookConfigs =
     role === 'owner'
       ? (
@@ -42,15 +50,40 @@ async function decorateApp(
             .collect()
         ).map((c) => ({ provider: c.provider, secret: c.secret }))
       : [];
+  const members = await ctx.db
+    .query('sourceAppMembers')
+    .withIndex('by_app', (q) => q.eq('sourceAppId', app._id))
+    .take(100);
+  const { tokenHash: _tokenHash, ...shown } = app;
   return {
-    ...app,
+    ...shown,
     logoUrl,
     logoColor: app.logoColor ?? null,
     role,
+    /** Null on your own apps, and when the owner's account has no name. */
+    ownerName: role === 'owner' ? null : await (memo ? memo.name(app.ownerId) : personName(ctx, app.ownerId)),
+    /** How many people have joined it, besides its owner. */
+    memberCount: members.filter((m) => m.acceptedAt).length,
     webhookConfigs,
     paused,
+    /** Until when the caller muted it for themselves; `mutedUntil` is for everyone. */
+    myMutedUntil: (await myMute(ctx, app._id, userId))?.until ?? null,
     /** Can't be deleted. */
     locked
+  };
+}
+
+type ListMemo = { locked: Promise<Id<'sourceApps'> | null>; name: (userId: string) => Promise<string | null> };
+
+function listMemo(ctx: QueryCtx): ListMemo {
+  const names = new Map<string, Promise<string | null>>();
+  return {
+    locked: lockedSourceAppId(ctx),
+    name: (userId) => {
+      let name = names.get(userId);
+      if (!name) names.set(userId, (name = personName(ctx, userId)));
+      return name;
+    }
   };
 }
 
@@ -58,10 +91,22 @@ export const listMine = query({
   args: {},
   handler: async (ctx) => {
     const userId = await requireAuth(ctx);
-    const accessible = await listAccessibleSourceApps(ctx, userId);
+    // pushr's own sender isn't one of theirs: no picker, count or older app should offer it (see pushrSender).
+    const accessible = (await listAccessibleSourceApps(ctx, userId)).filter(({ app }) => !app.system);
     const sorted = accessible.toSorted((a, b) => b.app.createdAt - a.app.createdAt);
     let isPaused: ((app: Doc<'sourceApps'>) => Promise<boolean>) | undefined;
-    return await Promise.all(sorted.map(({ app, role }) => decorateApp(ctx, app, role, userId, isPaused)));
+    const memo = listMemo(ctx);
+    return await Promise.all(sorted.map(({ app, role }) => decorateApp(ctx, app, role, userId, isPaused, memo)));
+  }
+});
+
+/** pushr's own sender (lib/pushrSender), once it has sent them something; null before. Shown apart from theirs. */
+export const pushrSender = query({
+  args: {},
+  handler: async (ctx) => {
+    const userId = await requireAuth(ctx);
+    const app = await findPushrSender(ctx, userId);
+    return app ? await decorateApp(ctx, app, 'owner', userId) : null;
   }
 });
 
@@ -78,6 +123,16 @@ export const getById = query({
     return await decorateApp(ctx, access.app, access.role, userId);
   }
 });
+
+/** The webhook provider most of an app's pushes came through, deleted ones included. */
+function topProvider(here: Doc<'notifications'>[], gone: Doc<'deletedPushes'>[]): string | undefined {
+  const tally = new Map<string, number>();
+  for (const n of here) {
+    if (n.webhookProvider) tally.set(n.webhookProvider, (tally.get(n.webhookProvider) ?? 0) + 1);
+  }
+  addProviders(tally, gone);
+  return [...tally].toSorted((a, b) => b[1] - a[1])[0]?.[0];
+}
 
 /**
  * Lightweight stats for the mini dashboard in source app detail.
@@ -101,30 +156,29 @@ export const getStats = query({
       .order('desc')
       .take(100);
 
-    const count7d = recent.filter((n) => n.createdAt >= sevenDaysAgo).length;
-    const count30d = recent.filter((n) => n.createdAt >= thirtyDaysAgo).length;
-    const lastAt = recent.length > 0 ? recent[0].createdAt : undefined;
+    const gone = await deletedSince(ctx, id, thirtyDaysAgo);
+    const goneAt = arrivals(gone, thirtyDaysAgo);
+    const count7d =
+      recent.filter((n) => n.createdAt >= sevenDaysAgo).length + countIn(goneAt, sevenDaysAgo);
+    const count30d = recent.filter((n) => n.createdAt >= thirtyDaysAgo).length + countIn(goneAt);
+    const lastAt = Math.max(recent[0]?.createdAt ?? 0, gone.at(-1)?.lastAt ?? 0) || undefined;
 
     // Rough ack rate from recent items that had ack requested
     const ackRequested = recent.filter((n) => n.ack);
     const acked = ackRequested.filter((n) => n.acknowledgedAt);
-    const ackRate = ackRequested.length > 0 ? acked.length / ackRequested.length : undefined;
+    const alarms = ackRequested.length + sumOf(gone, 'alarms');
+    const ackRate = alarms > 0 ? (acked.length + sumOf(gone, 'acknowledged')) / alarms : undefined;
 
     // Delivery success rate from aggregates already stored on notifications
     const withAttempts = recent.filter((n) => n.attemptedDeviceCount > 0);
-    const totalAttempted = withAttempts.reduce((sum, n) => sum + n.attemptedDeviceCount, 0);
-    const totalSuccess = withAttempts.reduce((sum, n) => sum + n.successDeviceCount, 0);
+    const totalAttempted =
+      withAttempts.reduce((sum, n) => sum + n.attemptedDeviceCount, 0) + sumOf(gone, 'attempted');
+    const totalSuccess =
+      withAttempts.reduce((sum, n) => sum + n.successDeviceCount, 0) + sumOf(gone, 'arrived');
     const deliverySuccessRate = totalAttempted > 0 ? Math.round((totalSuccess / totalAttempted) * 100) : undefined;
 
     // Infer primary provider from recent webhook activity (great for branding/recipes)
-    const providers = recent
-      .map((n) => n.webhookProvider)
-      .filter(Boolean) as string[];
-    const primaryProvider = providers.length > 0
-      ? providers.reduce((a, b, _, arr) =>
-          arr.filter(v => v === a).length >= arr.filter(v => v === b).length ? a : b
-        )
-      : undefined;
+    const primaryProvider = topProvider(recent, gone);
 
     return {
       notificationCount7d: count7d,
@@ -134,6 +188,92 @@ export const getStats = query({
       deliverySuccessRate,
       primaryProvider,
     };
+  }
+});
+
+/** Most pushes read for one day's bar; a busier day says "200+". */
+const DAY_CAP = 200;
+
+/**
+ * The top of an app's page: pushes per day, when the last one came, how many
+ * arrived and what mostly sends them. `days` is when each day starts where
+ * the caller is, oldest first; the last one runs until now.
+ */
+export const getOverview = query({
+  args: { id: v.id('sourceApps'), days: v.array(v.number()) },
+  handler: async (ctx, args) => {
+    const userId = await requireAuth(ctx);
+    if (!(await getSourceAppRole(ctx, args.id, userId))) return null;
+    const starts = args.days.slice(-7);
+    const perDay = await Promise.all(
+      starts.map((from, i) => {
+        const to = starts.at(i + 1);
+        return ctx.db
+          .query('notifications')
+          .withIndex('by_sourceApp_created', (q) => {
+            const since = q.eq('sourceAppId', args.id).gte('createdAt', from);
+            return to === undefined ? since : since.lt('createdAt', to);
+          })
+          .order('desc')
+          .take(DAY_CAP);
+      })
+    );
+    const last = await ctx.db
+      .query('notifications')
+      .withIndex('by_sourceApp_created', (q) => q.eq('sourceAppId', args.id))
+      .order('desc')
+      .filter((q) => q.neq(q.field('pending'), true))
+      .first();
+    // Scheduled pushes count once they're sent.
+    const sent = perDay.flat().filter((n) => !n.pending);
+    const since = starts.at(0) ?? Date.now();
+    const gone = await deletedSince(ctx, args.id, since);
+    const goneAt = arrivals(gone, since);
+    const attempted = sent.reduce((sum, n) => sum + n.attemptedDeviceCount, 0) + sumOf(gone, 'attempted');
+    const arrived = sent.reduce((sum, n) => sum + n.successDeviceCount, 0) + sumOf(gone, 'arrived');
+    return {
+      days: perDay.map((rows, i) => ({
+        count: rows.filter((n) => !n.pending).length + countIn(goneAt, starts[i], starts.at(i + 1)),
+        more: rows.length === DAY_CAP
+      })),
+      lastAt: Math.max(last?.createdAt ?? 0, gone.at(-1)?.lastAt ?? 0) || null,
+      deliveredPercent: attempted > 0 ? Math.round((arrived / attempted) * 100) : null,
+      primaryProvider: topProvider(sent, gone) ?? null
+    };
+  }
+});
+
+/** Most a week's count reads per app; the list shows "100+" past it. */
+const ACTIVITY_CAP = 100;
+
+/**
+ * The Apps list's activity line for several apps in one call: how many pushes
+ * each sent in the last 7 days and the provider most of them came through.
+ * Apps the caller can't see are left out.
+ */
+export const getActivity = query({
+  args: { ids: v.array(v.id('sourceApps')) },
+  handler: async (ctx, { ids }) => {
+    const userId = await requireAuth(ctx);
+    const since = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    const rows = await Promise.all(
+      ids.slice(0, 20).map(async (id) => {
+        if (!(await getSourceAppRole(ctx, id, userId))) return null;
+        const week = await ctx.db
+          .query('notifications')
+          .withIndex('by_sourceApp_created', (q) => q.eq('sourceAppId', id).gte('createdAt', since))
+          .order('desc')
+          .take(ACTIVITY_CAP);
+        const gone = await deletedSince(ctx, id, since);
+        return {
+          id,
+          count7d: week.length + countIn(arrivals(gone, since)),
+          more: week.length === ACTIVITY_CAP,
+          primaryProvider: topProvider(week, gone)
+        };
+      })
+    );
+    return rows.filter((row): row is NonNullable<typeof row> => row !== null);
   }
 });
 
@@ -147,36 +287,48 @@ export const create = mutation({
     id: v.id('sourceApps'),
     token: v.string()
   }),
-  handler: async (ctx, args) => {
-    const ownerId = await requireAuth(ctx);
-    if (args.name.trim().length === 0) {
-      throw new ConvexError('Name is required');
-    }
-    if (args.logoStorageId) await requireLogoBlob(ctx, args.logoStorageId);
-
-
-    const token = generateToken();
-    const tokenHash = await hashToken(token);
-    const tokenPrefix = tokenDisplayPrefix(token);
-    const id = await ctx.db.insert('sourceApps', {
-      ownerId,
-      name: args.name.trim(),
-      description: args.description?.trim() || undefined,
-      tokenHash,
-      tokenPrefix,
-      enabled: true,
-      createdAt: Date.now(),
-      logoStorageId: args.logoStorageId
-    });
-    if (args.logoStorageId) {
-      await ctx.scheduler.runAfter(0, internal.logoColor.extract, {
-        id,
-        storageId: args.logoStorageId
-      });
-    }
-    return { id, token };
-  }
+  handler: async (ctx, args) => createSourceApp(ctx, await requireAuth(ctx), args)
 });
+
+/** Throws SOURCE_APP_LIMIT when `ownerId`'s plan has no room for another sender. */
+export async function requireSenderRoom(ctx: MutationCtx, ownerId: string): Promise<void> {
+}
+
+/** A new sender for `ownerId`, within their plan's and the rate limit's allowance, and its token, shown once. */
+export async function createSourceApp(
+  ctx: MutationCtx,
+  ownerId: string,
+  args: { name: string; description?: string; logoStorageId?: Id<'_storage'> }
+): Promise<{ id: Id<'sourceApps'>; token: string }> {
+  if (args.name.trim().length === 0) {
+    throw new ConvexError('Name is required');
+  }
+  if (args.logoStorageId) await requireLogoBlob(ctx, args.logoStorageId);
+
+  await requireSenderRoom(ctx, ownerId);
+
+  await requireWithinLimit(ctx, 'createApp', ownerId);
+  const token = generateToken();
+  const tokenHash = await hashToken(token);
+  const tokenPrefix = tokenDisplayPrefix(token);
+  const id = await ctx.db.insert('sourceApps', {
+    ownerId,
+    name: args.name.trim(),
+    description: args.description?.trim() || undefined,
+    tokenHash,
+    tokenPrefix,
+    enabled: true,
+    createdAt: Date.now(),
+    logoStorageId: args.logoStorageId
+  });
+  if (args.logoStorageId) {
+    await ctx.scheduler.runAfter(0, internal.logoColor.extract, {
+      id,
+      storageId: args.logoStorageId
+    });
+  }
+  return { id, token };
+}
 
 /**
  * Internal (CLI): find-or-create an owner's source app by name and return a
@@ -194,7 +346,7 @@ export const provisionForOwner = internalMutation({
         .query('sourceApps')
         .withIndex('by_owner', (q) => q.eq('ownerId', args.ownerId))
         .collect()
-    ).find((a) => a.name === args.name && !a.revokedAt);
+    ).find((a) => a.name === args.name && !a.revokedAt && !a.system);
     if (existing) {
       await ctx.db.patch(existing._id, { tokenHash, tokenPrefix, enabled: true });
       return { id: existing._id, token, created: false };
@@ -239,6 +391,32 @@ export const setMute = mutation({
   }
 });
 
+/**
+ * Mute an app for the caller alone, until `until` (ms since epoch); null
+ * unmutes it. Anyone on the app can: nobody else's pushes change.
+ */
+export const setMyMute = mutation({
+  args: { id: v.id('sourceApps'), until: v.union(v.null(), v.number()) },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const userId = await requireAuth(ctx);
+    await requireSourceAppRole(ctx, args.id, userId, 'viewer');
+    await applyMyMute(ctx, args.id, userId, args.until);
+    return null;
+  }
+});
+
+export async function applyMyMute(ctx: MutationCtx, id: Id<'sourceApps'>, userId: string, until: number | null) {
+  const row = await myMute(ctx, id, userId);
+  if (until === null) {
+    if (row) await ctx.db.delete(row._id);
+  } else if (row) {
+    await ctx.db.patch(row._id, { until });
+  } else {
+    await ctx.db.insert('sourceAppMutes', { sourceAppId: id, userId, until });
+  }
+}
+
 export const setQuietHours = mutation({
   args: {
     id: v.id('sourceApps'),
@@ -250,21 +428,30 @@ export const setQuietHours = mutation({
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx);
     const { app } = await requireSourceAppRole(ctx, args.id, userId, 'editor');
-    void app; // referenced inside the stripped block; keep handler input alive
-    const valid = (n: number | null) => n === null || (Number.isInteger(n) && n >= 0 && n < 1440);
-    if (!valid(args.start) || !valid(args.end)) {
-      throw new ConvexError('Quiet hours must be integers between 0 and 1439');
-    }
-    if (args.timeZone !== undefined && !isValidTimeZone(args.timeZone)) {
-      throw new ConvexError('Unknown time zone');
-    }
-    await ctx.db.patch(args.id, {
-      quietStart: args.start ?? undefined,
-      quietEnd: args.end ?? undefined,
-      quietTimeZone: args.start === null ? undefined : args.timeZone
-    });
+    await ctx.db.patch(args.id, await quietHoursPatch(ctx, app, args));
   }
 });
+
+/** The fields to set for these quiet hours on `app`; throws when they're invalid or need Pro. */
+export async function quietHoursPatch(
+  ctx: QueryCtx,
+  app: Doc<'sourceApps'>,
+  args: { start: number | null; end: number | null; timeZone?: string }
+) {
+  void app; // referenced inside the stripped block; keep handler input alive
+  const valid = (n: number | null) => n === null || (Number.isInteger(n) && n >= 0 && n < 1440);
+  if (!valid(args.start) || !valid(args.end)) {
+    throw new ConvexError('Quiet hours must be integers between 0 and 1439');
+  }
+  if (args.timeZone !== undefined && !isValidTimeZone(args.timeZone)) {
+    throw new ConvexError('Unknown time zone');
+  }
+  return {
+    quietStart: args.start ?? undefined,
+    quietEnd: args.end ?? undefined,
+    quietTimeZone: args.start === null ? undefined : args.timeZone
+  };
+}
 
 function isValidTimeZone(tz: string): boolean {
   try {
@@ -346,7 +533,7 @@ export const rotateToken = mutation({
     const userId = await requireAuth(ctx);
     const { app } = await requireSourceAppRole(ctx, args.id, userId, 'owner');
     if (app.revokedAt) {
-      throw new ConvexError('Cannot rotate a revoked app — create a new one');
+      throw new ConvexError('Cannot rotate a revoked sender — create a new one');
     }
     const token = generateToken();
     const tokenHash = await hashToken(token);
@@ -389,6 +576,12 @@ export async function purgeAppSecrets(ctx: MutationCtx, app: Doc<'sourceApps'>) 
     .withIndex('by_app', (q) => q.eq('sourceAppId', app._id))
     .collect();
   for (const m of members) await ctx.db.delete(m._id);
+
+  const mutes = await ctx.db
+    .query('sourceAppMutes')
+    .withIndex('by_app_user', (q) => q.eq('sourceAppId', app._id))
+    .collect();
+  for (const m of mutes) await ctx.db.delete(m._id);
 
   const invites = await ctx.db
     .query('sourceAppInvites')
@@ -513,11 +706,23 @@ export const sweepDeletedAppData = internalMutation({
       workDone++;
     }
 
+    const gone = await ctx.db
+      .query('deletedPushes')
+      .withIndex('by_sourceAppId_and_day', (q) => q.eq('sourceAppId', appId))
+      .take(SWEEP_BATCH);
+    for (const g of gone) await ctx.db.delete(g._id);
+
     const rate = await ctx.db
       .query('notifyRate')
       .withIndex('by_sourceApp', (q) => q.eq('sourceAppId', appId))
       .take(SWEEP_BATCH);
     for (const r of rate) await ctx.db.delete(r._id);
+
+    const logged = await ctx.db
+      .query('requestLog')
+      .withIndex('by_sourceApp_and_at', (q) => q.eq('sourceAppId', appId))
+      .take(SWEEP_BATCH);
+    for (const l of logged) await ctx.db.delete(l._id);
 
     if (workDone > 0) {
       await ctx.scheduler.runAfter(0, internal.sourceApps.sweepDeletedAppData, { appId });
@@ -537,7 +742,8 @@ export const sweepDeletedAppData = internalMutation({
 export const generateLogoUploadUrl = mutation({
   args: {},
   handler: async (ctx) => {
-    await requireAuth(ctx);
+    const userId = await requireAuth(ctx);
+    await requireWithinLimit(ctx, 'uploadLogo', userId);
     return await ctx.storage.generateUploadUrl();
   }
 });
@@ -550,31 +756,35 @@ export const setLogo = mutation({
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx);
     const { app } = await requireSourceAppRole(ctx, args.id, userId, 'editor');
-    await requireLogoBlob(ctx, args.storageId, { sourceApp: app._id });
-    // Replace any previous logo to avoid orphaned blobs.
-    if (app.logoStorageId && app.logoStorageId !== args.storageId) {
-      try {
-        await ctx.storage.delete(app.logoStorageId);
-      } catch {
-        // Already gone — ignore.
-      }
-    }
-    // Clear the previous color up front — a stale one is worse than none while
-    // the new logo's color is still being derived.
-    await ctx.db.patch(args.id, {
-      logoStorageId: args.storageId,
-      logoColor: undefined,
-      logoShape: undefined
-    });
-    // Decoding needs the Node runtime, so it can't happen inside this
-    // transaction. Scheduling it keeps the upload fast and lets a failure to
-    // read the image be non-fatal.
-    await ctx.scheduler.runAfter(0, internal.logoColor.extract, {
-      id: args.id,
-      storageId: args.storageId
-    });
+    await applyLogo(ctx, app, args.storageId);
   }
 });
+
+export async function applyLogo(ctx: MutationCtx, app: Doc<'sourceApps'>, storageId: Id<'_storage'>) {
+  await requireLogoBlob(ctx, storageId, { sourceApp: app._id });
+  // Replace any previous logo to avoid orphaned blobs.
+  if (app.logoStorageId && app.logoStorageId !== storageId) {
+    try {
+      await ctx.storage.delete(app.logoStorageId);
+    } catch {
+      // Already gone — ignore.
+    }
+  }
+  // Clear the previous color up front — a stale one is worse than none while
+  // the new logo's color is still being derived.
+  await ctx.db.patch(app._id, {
+    logoStorageId: storageId,
+    logoColor: undefined,
+    logoShape: undefined
+  });
+  // Decoding needs the Node runtime, so it can't happen inside this
+  // transaction. Scheduling it keeps the upload fast and lets a failure to
+  // read the image be non-fatal.
+  await ctx.scheduler.runAfter(0, internal.logoColor.extract, {
+    id: app._id,
+    storageId
+  });
+}
 
 /**
  * Write back a color derived by `logoColor.extract`.
@@ -588,48 +798,23 @@ export const setLogoColorInternal = internalMutation({
     id: v.id('sourceApps'),
     storageId: v.id('_storage'),
     color: v.union(v.string(), v.null()),
-    shape: v.optional(v.union(v.literal('circle'), v.literal('free'), v.literal('square'), v.null()))
+    shape: v.optional(v.union(v.literal('circle'), v.literal('free'), v.literal('square'), v.null())),
+    // The logo redrawn with room around it (lib/logoFrame), which replaces the upload.
+    framedStorageId: v.optional(v.id('_storage'))
   },
   handler: async (ctx, args) => {
     const app = await ctx.db.get(args.id);
-    if (!app) return;
-    if (app.logoStorageId !== args.storageId) return;
-    await ctx.db.patch(args.id, { logoColor: args.color ?? undefined, logoShape: args.shape ?? undefined });
-  }
-});
-
-/**
- * Derive colors for logos uploaded before `logoColor` existed.
- *
- * Batched and self-rescheduling so it stays inside a single transaction's
- * read/write limits however many apps exist. Run once from the dashboard:
- * `npx convex run sourceApps:backfillLogoColors '{}'`
- */
-export const backfillLogoColors = internalMutation({
-  args: { cursor: v.optional(v.string()) },
-  handler: async (ctx, args) => {
-    const BATCH = 50;
-    const page = await ctx.db.query('sourceApps').paginate({
-      numItems: BATCH,
-      cursor: args.cursor ?? null
+    if (!app || app.logoStorageId !== args.storageId) {
+      // Replaced or removed while this ran: the framed copy belongs to nothing.
+      if (args.framedStorageId) await ctx.storage.delete(args.framedStorageId);
+      return;
+    }
+    await ctx.db.patch(args.id, {
+      logoColor: args.color ?? undefined,
+      logoShape: args.shape ?? undefined,
+      ...(args.framedStorageId ? { logoStorageId: args.framedStorageId } : {})
     });
-
-    let scheduled = 0;
-    for (const app of page.page) {
-      if (!app.logoStorageId || (app.logoColor !== undefined && app.logoShape !== undefined)) continue;
-      await ctx.scheduler.runAfter(0, internal.logoColor.extract, {
-        id: app._id,
-        storageId: app.logoStorageId
-      });
-      scheduled++;
-    }
-
-    if (!page.isDone) {
-      await ctx.scheduler.runAfter(0, internal.sourceApps.backfillLogoColors, {
-        cursor: page.continueCursor
-      });
-    }
-    return { scheduled, done: page.isDone };
+    if (args.framedStorageId) await ctx.storage.delete(args.storageId);
   }
 });
 
@@ -638,17 +823,42 @@ export const removeLogo = mutation({
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx);
     const { app } = await requireSourceAppRole(ctx, args.id, userId, 'editor');
-    if (app.logoStorageId) {
-      try {
-        await ctx.storage.delete(app.logoStorageId);
-      } catch {
-        // Already gone — ignore.
-      }
+    await clearLogo(ctx, app);
+  }
+});
+
+export async function clearLogo(ctx: MutationCtx, app: Doc<'sourceApps'>) {
+  if (app.logoStorageId) {
+    try {
+      await ctx.storage.delete(app.logoStorageId);
+    } catch {
+      // Already gone — ignore.
     }
-    await ctx.db.patch(args.id, {
-      logoStorageId: undefined,
-      logoColor: undefined,
-      logoShape: undefined
-    });
+  }
+  await ctx.db.patch(app._id, {
+    logoStorageId: undefined,
+    logoColor: undefined,
+    logoShape: undefined
+  });
+}
+
+/**
+ * Runs every uploaded logo through `logoColor.extract` again, so logos from
+ * before framing get the same room around them. Safe to repeat: a framed logo
+ * is left alone. `bunx convex run sourceApps:reframeLogos`.
+ */
+export const reframeLogos = internalMutation({
+  args: { cursor: v.optional(v.union(v.string(), v.null())) },
+  handler: async (ctx, args) => {
+    const page = await ctx.db.query('sourceApps').paginate({ numItems: 100, cursor: args.cursor ?? null });
+    // Spread out so a big batch doesn't decode a hundred images at once.
+    await Promise.all(
+      page.page.flatMap((app, i) =>
+        app.logoStorageId
+          ? [ctx.scheduler.runAfter(i * 500, internal.logoColor.extract, { id: app._id, storageId: app.logoStorageId })]
+          : []
+      )
+    );
+    if (!page.isDone) await ctx.scheduler.runAfter(60_000, internal.sourceApps.reframeLogos, { cursor: page.continueCursor });
   }
 });

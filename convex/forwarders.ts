@@ -10,6 +10,7 @@ import {
 import { api, internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { requireAuth } from './lib/auth';
+import { requireWithinLimit } from './lib/limits';
 import { appLocked } from './lib/sharing';
 
 /**
@@ -95,7 +96,7 @@ async function requireOwnerOfApp(
 ): Promise<string> {
   const userId = await requireAuth(ctx);
   const app = await ctx.db.get(sourceAppId);
-  if (!app) throw new ConvexError({ code: 'NOT_FOUND', message: 'Source app not found' });
+  if (!app) throw new ConvexError({ code: 'NOT_FOUND', message: 'Sender not found' });
   if (app.ownerId !== userId) {
     throw new ConvexError({ code: 'FORBIDDEN', message: 'Owner access required' });
   }
@@ -106,7 +107,7 @@ async function requireOwnerOfApp(
 /** pushr's own app takes no changes from clients (see lib/sharing's appLocked). */
 async function requireUnlocked(ctx: Parameters<typeof appLocked>[0], sourceAppId: Id<'sourceApps'>) {
   if (await appLocked(ctx, sourceAppId)) {
-    throw new ConvexError({ code: 'FORBIDDEN', message: 'This is pushr’s own app. It’s changed from the backend only.' });
+    throw new ConvexError({ code: 'FORBIDDEN', message: 'This is pushr’s own sender. It’s changed from the backend only.' });
   }
 }
 
@@ -208,6 +209,7 @@ export const test = mutation({
     if (!row || row.ownerId !== userId) {
       throw new ConvexError({ code: 'NOT_FOUND', message: 'Forwarder not found' });
     }
+    await requireWithinLimit(ctx, 'testForwarder', userId);
     await ctx.scheduler.runAfter(0, internal.forwarders.sendTestMessage, { forwarderId: id });
   }
 });
