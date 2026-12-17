@@ -1,5 +1,5 @@
 /**
- * Transactional email through Resend's HTTP API. The emails themselves are
+ * Transactional email through the Resend component (lib/resend.ts). The emails themselves are
  * react-email templates in convex/mail/ (preview them with `bun run emails`);
  * these helpers name one and its props, and emails.send renders and sends it.
  *
@@ -8,6 +8,8 @@
  * reads replies: receivers trust a no-reply address less. Without a key, emails are logged
  * and skipped, so local and self-hosted deployments keep working.
  */
+
+import { resend } from './resend';
 
 /** A rendered email, ready for Resend. */
 export type RenderedEmail = {
@@ -20,32 +22,31 @@ export type RenderedEmail = {
   unsubscribeUrl?: string;
 };
 
-export async function sendEmail(email: RenderedEmail): Promise<void> {
-  const key = process.env.RESEND_API_KEY;
-  if (!key) {
+/** Sends through the Resend component (lib/resend.ts). Without a key it's logged and skipped. */
+export async function sendEmail(ctx: RunMutationCtx, email: RenderedEmail): Promise<void> {
+  if (!process.env.RESEND_API_KEY) {
     console.warn(`[email] RESEND_API_KEY not set; skipped "${email.subject}" to ${email.to}`);
     return;
   }
-  const res = await fetch('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      from: process.env.EMAIL_FROM ?? 'pushr <support@pushr.sh>',
-      to: [email.to],
-      ...(email.replyTo ? { reply_to: email.replyTo } : {}),
-      subject: email.subject,
-      html: email.html,
-      text: email.text,
-      ...(email.unsubscribeUrl
-        ? { headers: { 'List-Unsubscribe': `<${email.unsubscribeUrl}>`, 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' } }
-        : {})
-    })
+  await resend().sendEmail(ctx, {
+    from: process.env.EMAIL_FROM ?? 'pushr <support@pushr.sh>',
+    to: email.to,
+    subject: email.subject,
+    html: email.html,
+    text: email.text,
+    ...(email.replyTo ? { replyTo: [email.replyTo] } : {}),
+    ...(email.unsubscribeUrl
+      ? {
+          headers: [
+            { name: 'List-Unsubscribe', value: `<${email.unsubscribeUrl}>` },
+            { name: 'List-Unsubscribe-Post', value: 'List-Unsubscribe=One-Click' }
+          ]
+        }
+      : {})
   });
-  if (!res.ok) {
-    // Thrown so Better Auth reports the failure instead of claiming the email went out.
-    throw new Error(`Resend returned ${res.status}: ${(await res.text()).slice(0, 200)}`);
-  }
 }
+
+type RunMutationCtx = Parameters<ReturnType<typeof resend>['sendEmail']>[0];
 
 type Props = {
   'reset-password': import('../mail/resetPassword').ResetPasswordProps;
@@ -55,6 +56,9 @@ type Props = {
   'phone-stopped': import('../mail/phoneStopped').PhoneStoppedProps;
   'password-changed': import('../mail/passwordChanged').PasswordChangedProps;
   'invite-accepted': import('../mail/inviteAccepted').InviteAcceptedProps;
+  'two-factor-off': import('../mail/twoFactorOff').TwoFactorOffProps;
+  'backup-code-used': import('../mail/backupCodeUsed').BackupCodeUsedProps;
+  'account-alert': import('../mail/accountAlert').AccountAlertProps;
 };
 
 export type Template = keyof Props;
@@ -64,7 +68,13 @@ export type EmailProps<T extends Template> = Props[T];
 export type Email = { [T in Template]: { to: string; template: T; props: Props[T] } }[Template];
 
 export function resetPasswordEmail(to: string, url: string): Email {
-  return { to, template: 'reset-password', props: { url, to } };
+  let back = '';
+  try {
+    back = new URL(url).searchParams.get('callbackURL') ?? '';
+  } catch {}
+  // Asked for on the website, the link comes back to the website rather than the app.
+  const web = /^https?:\/\//.test(back);
+  return { to, template: 'reset-password', props: { url, to, ...(web ? { web } : {}) } };
 }
 
 
@@ -86,6 +96,46 @@ export function phoneStoppedEmail(to: string, props: Props['phone-stopped']): Em
 
 export function passwordChangedEmail(to: string, how: Props['password-changed']['how']): Email {
   return { to, template: 'password-changed', props: { to, how, at: Date.now() } };
+}
+
+export function backupCodeUsedEmail(to: string, left: number): Email {
+  return { to, template: 'backup-code-used', props: { to, left, at: Date.now() } };
+}
+
+export function signInAddedEmail(to: string, provider: string): Email {
+  return { to, template: 'account-alert', props: { to, kind: 'sign-in-added', provider, at: Date.now() } };
+}
+
+export function codesLockedEmail(to: string): Email {
+  return { to, template: 'account-alert', props: { to, kind: 'codes-locked', at: Date.now() } };
+}
+
+/**
+ * Which throttle budget an email draws on (emailThrottle.ts). Security notices
+ * get their own, so nobody can use up an address's allowance with resets or
+ * invites and keep the owner from hearing that their account changed.
+ */
+export type EmailKind = 'alert' | 'recovery' | 'other';
+
+export function kindOf(email: Email): EmailKind {
+  // The welcome email carries the sign-up's confirm link.
+  if (email.template === 'welcome' && email.props.confirmUrl) return 'recovery';
+  switch (email.template) {
+    case 'password-changed':
+    case 'two-factor-off':
+    case 'backup-code-used':
+    case 'account-alert':
+      return 'alert';
+    case 'reset-password':
+    case 'verify-email':
+      return 'recovery';
+    default:
+      return 'other';
+  }
+}
+
+export function twoFactorOffEmail(to: string, how: Props['two-factor-off']['how']): Email {
+  return { to, template: 'two-factor-off', props: { to, how, at: Date.now() } };
 }
 
 export function inviteAcceptedEmail(to: string, props: Props['invite-accepted']): Email {

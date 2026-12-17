@@ -1,6 +1,6 @@
 import { v, ConvexError } from 'convex/values';
 import { internalMutation, mutation, query, type MutationCtx } from './_generated/server';
-import type { Id } from './_generated/dataModel';
+import type { Doc, Id } from './_generated/dataModel';
 import { sha256Hex } from './lib/tokens';
 import { internal } from './_generated/api';
 import { requireAuth } from './lib/auth';
@@ -87,10 +87,12 @@ async function recordUpdateToken(
   // `activityId` is caller-supplied, so two unrelated users can pick the same
   // one. Match on the row this caller can actually reach.
   let row = null as (typeof candidates)[number] | null;
+  let role: 'owner' | 'editor' | 'viewer' | null = null;
   for (const candidate of candidates) {
     const access = await getSourceAppRole(ctx, candidate.sourceAppId, callerId);
     if (access) {
       row = candidate;
+      role = access.role;
       break;
     }
   }
@@ -123,6 +125,12 @@ async function recordUpdateToken(
       deviceId: args.deviceId
     });
     return;
+  }
+  // One token per activity: a member's phone may take it when it's free or
+  // already theirs, but only the sender's owner can take it from someone else.
+  if (row.deviceId && row.deviceId !== args.deviceId && role !== 'owner') {
+    const holder = await ctx.db.get(row.deviceId);
+    if (holder && holder.ownerId !== callerId) return;
   }
   const isNewToken = row.pushUpdateToken !== args.pushUpdateToken;
   await ctx.db.patch(row._id, {
@@ -169,3 +177,19 @@ export const listMine = query({
       .map(({ pushUpdateToken: _token, ...row }) => row);
   }
 });
+
+/** A member leaving a sender takes their phone off its running activities. */
+export async function forgetMemberActivities(ctx: MutationCtx, app: Doc<'sourceApps'>, userId: string) {
+  const rows = await ctx.db
+    .query('liveActivities')
+    .withIndex('by_owner_started', (q) => q.eq('ownerId', app.ownerId))
+    .order('desc')
+    .take(200);
+  for (const row of rows) {
+    if (row.sourceAppId !== app._id || !row.deviceId || row.endedAt !== undefined) continue;
+    const device = await ctx.db.get(row.deviceId);
+    if (device?.ownerId === userId) {
+      await ctx.db.patch(row._id, { pushUpdateToken: undefined, nativeActivityId: undefined, deviceId: undefined });
+    }
+  }
+}

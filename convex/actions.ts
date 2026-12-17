@@ -152,40 +152,37 @@ export const invoke = action({
     let callbackError: string | undefined;
     // Re-checked here as well as at /notify: rows stored before the check
     // existed would otherwise still be callable.
-    let unsafe = act.callbackUrl ? unsafeCallbackReason(act.callbackUrl) : null;
-    const host = act.callbackUrl && !unsafe ? hostToResolve(act.callbackUrl) : null;
-    if (host) {
-      const resolved = await ctx.runAction(internal.resolveHost.privateReason, { host });
-      if (resolved === 'private') unsafe = 'callbackUrl must be a public host';
-      if (resolved === 'unresolved') unsafe = `Couldn't find ${host}`;
-    }
+    const unsafe = act.callbackUrl ? unsafeCallbackReason(act.callbackUrl) : null;
     if (unsafe) {
       callbackError = unsafe;
     } else if (act.callbackUrl) {
-      try {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), CALLBACK_TIMEOUT_MS);
-        const res = await fetch(act.callbackUrl, {
-          method: 'POST',
-          headers,
-          body,
-          // A redirect could point anywhere, including addresses the URL check
-          // would have refused.
-          redirect: 'manual',
-          signal: controller.signal
-        });
-        clearTimeout(timeout);
+      // A Node action whose connection is held to public addresses (outbound.ts).
+      // Only the status is kept: echoing the body back would let a token holder
+      // read responses from whatever the URL reaches.
+      const res = await ctx.runAction(internal.outbound.request, {
+        url: act.callbackUrl,
+        method: 'POST',
+        headers,
+        body,
+        timeoutMs: CALLBACK_TIMEOUT_MS,
+        maxBytes: 0
+      });
+      if (!res.ok) {
+        callbackError =
+          res.reason === 'private'
+            ? 'callbackUrl must be a public host'
+            : res.reason === 'unresolved'
+              ? `Couldn't find ${hostToResolve(act.callbackUrl) ?? new URL(act.callbackUrl).hostname}`
+              : res.reason === 'timeout'
+                ? 'Timed out'
+                : 'Request failed';
+      } else {
         callbackStatus = res.status;
-        // Only the status is kept; echoing the body back would let a token
-        // holder read responses from whatever the URL reaches.
         if (res.status >= 300 && res.status < 400) {
           callbackError = `HTTP ${res.status} (redirects are not followed)`;
-        } else if (!res.ok) {
+        } else if (res.status < 200 || res.status >= 300) {
           callbackError = `HTTP ${res.status}`;
         }
-      } catch (err) {
-        callbackError =
-          err instanceof Error && err.name === 'AbortError' ? 'Timed out' : 'Request failed';
       }
     }
 

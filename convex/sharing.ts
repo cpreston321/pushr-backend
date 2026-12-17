@@ -15,6 +15,7 @@ import {
   MAX_LINKS_PER_INVITE
 } from './lib/sharing';
 import { forgetMute } from './lib/mutes';
+import { forgetMemberActivities } from './liveActivities';
 import { inviteAcceptedEmail, inviteEmail } from './lib/email';
 import { queueEmail, userContact } from './lib/accountMail';
 import { SELF_HOSTED } from './lib/deployment';
@@ -237,7 +238,7 @@ export const inviteByEmail = mutation({
         invitedByName: inviterName
       });
       const link = await createInviteLink(ctx, live._id);
-      const delivery = await notifyInvitee(ctx, { email, inviteId: live._id, app, inviterName, inviterEmail: inviter.email ?? null, role: args.role, link });
+      const delivery = await notifyInvitee(ctx, { email, inviteId: live._id, app, inviterName, inviterEmail: inviter.email ?? null, role: args.role });
       return { inviteId: live._id, refreshed: true as const, link, delivery };
     }
 
@@ -252,7 +253,7 @@ export const inviteByEmail = mutation({
       expiresAt: now + INVITE_TTL_MS
     });
     const link = await createInviteLink(ctx, inviteId);
-    const delivery = await notifyInvitee(ctx, { email, inviteId, app, inviterName, inviterEmail: inviter.email ?? null, role: args.role, link });
+    const delivery = await notifyInvitee(ctx, { email, inviteId, app, inviterName, inviterEmail: inviter.email ?? null, role: args.role });
     return { inviteId, refreshed: false as const, link, delivery };
   }
 });
@@ -361,7 +362,11 @@ const INVITE_PAGE = 'https://pushr.sh/invite/';
  * itself; a self-hosted server's links name the server so the app can tell
  * which one the invite is for.
  */
-async function createInviteLink(ctx: MutationCtx, inviteId: Id<'sourceAppInvites'>): Promise<string> {
+async function createInviteLink(
+  ctx: MutationCtx,
+  inviteId: Id<'sourceAppInvites'>,
+  opts: { emailed?: boolean } = {}
+): Promise<string> {
   const existing = await ctx.db
     .query('sourceAppInviteLinks')
     .withIndex('by_invite', (q) => q.eq('inviteId', inviteId))
@@ -373,7 +378,8 @@ async function createInviteLink(ctx: MutationCtx, inviteId: Id<'sourceAppInvites
   await ctx.db.insert('sourceAppInviteLinks', {
     inviteId,
     tokenHash: await hashToken(token),
-    createdAt: Date.now()
+    createdAt: Date.now(),
+    ...(opts.emailed ? { emailed: true } : {})
   });
   if (!SELF_HOSTED) return `${INVITE_PAGE}${token}`;
   // SITE_URL first: a server on a custom domain is known to the app by that,
@@ -383,16 +389,20 @@ async function createInviteLink(ctx: MutationCtx, inviteId: Id<'sourceAppInvites
   return `${INVITE_PAGE}${token}?s=${encodeURIComponent(site)}&c=${encodeURIComponent(cloud)}`;
 }
 
+async function linkForToken(ctx: QueryCtx, token: string): Promise<Doc<'sourceAppInviteLinks'> | null> {
+  if (!token.startsWith('inv_') || token.length > 64) return null;
+  const tokenHash = await hashToken(token);
+  return await ctx.db
+    .query('sourceAppInviteLinks')
+    .withIndex('by_tokenHash', (q) => q.eq('tokenHash', tokenHash))
+    .unique();
+}
+
 async function inviteForToken(
   ctx: QueryCtx,
   token: string
 ): Promise<Doc<'sourceAppInvites'> | null> {
-  if (!token.startsWith('inv_') || token.length > 64) return null;
-  const tokenHash = await hashToken(token);
-  const link = await ctx.db
-    .query('sourceAppInviteLinks')
-    .withIndex('by_tokenHash', (q) => q.eq('tokenHash', tokenHash))
-    .unique();
+  const link = await linkForToken(ctx, token);
   return link ? await ctx.db.get(link.inviteId) : null;
 }
 
@@ -428,17 +438,18 @@ export const previewInvite = query({
 });
 
 /**
- * Accept an invite from its link. The link only ever went to the invited
- * address, so opening it proves the invitee owns that inbox: the account's
- * email counts as confirmed from here, with no separate confirmation step.
- * The account must use the invited email.
+ * Accept an invite from its link. The account must use the invited email.
+ * A link pushr emailed to that address, which the inviter never sees, also
+ * proves the invitee owns the inbox, so the email counts as confirmed from
+ * there. A link the inviter shared themselves proves nothing about the inbox.
  */
 export const acceptInviteByToken = mutation({
   args: { token: v.string() },
   handler: async (ctx, args) => {
     const me = await requireAuthIdentity(ctx);
-    const invite = await inviteForToken(ctx, args.token);
-    if (!invite) throw new ConvexError('This invite link is no longer valid');
+    const link = await linkForToken(ctx, args.token);
+    const invite = link ? await ctx.db.get(link.inviteId) : null;
+    if (!link || !invite) throw new ConvexError('This invite link is no longer valid');
     const closed = inviteClosedReason(invite);
     if (closed) throw new ConvexError(closed);
     if (!me.email || invite.email !== me.email) {
@@ -448,7 +459,7 @@ export const acceptInviteByToken = mutation({
         email: invite.email
       });
     }
-    if (!(await isEmailVerified(ctx, me.userId))) {
+    if (link.emailed && !(await isEmailVerified(ctx, me.userId))) {
       await ctx.runMutation(components.betterAuth.adapter.updateOne, {
         input: {
           model: 'user',
@@ -504,6 +515,8 @@ export const removeMember = mutation({
     }
     await ctx.db.delete(args.memberId);
     await forgetMute(ctx, args.sourceAppId, member.userId);
+    const app = await ctx.db.get(args.sourceAppId);
+    if (app) await forgetMemberActivities(ctx, app, member.userId);
   }
 });
 
@@ -581,6 +594,7 @@ export const leaveApp = mutation({
       .unique();
     if (member) await ctx.db.delete(member._id);
     await forgetMute(ctx, args.sourceAppId, userId);
+    await forgetMemberActivities(ctx, access.app, userId);
   }
 });
 
@@ -599,7 +613,6 @@ async function notifyInvitee(
     inviterName: string;
     inviterEmail: string | null;
     role: 'editor' | 'viewer';
-    link: string;
   }
 ): Promise<'pushed' | 'emailed' | 'none'> {
   const user = await ctx.runQuery(components.betterAuth.adapter.findOne, {
@@ -618,7 +631,7 @@ async function notifyInvitee(
   }
   // Without Resend (common on self-hosted servers) the email would only be logged.
   if (!process.env.RESEND_API_KEY) return 'none';
-  if (!(await ctx.runMutation(internal.emailThrottle.take, { email: args.email }))) return 'none';
+  if (!(await ctx.runMutation(internal.emailThrottle.take, { email: args.email, kind: 'other' }))) return 'none';
   await ctx.scheduler.runAfter(
     0,
     internal.emails.send,
@@ -631,7 +644,7 @@ async function notifyInvitee(
       appLogoUrl: args.app.logoStorageId ? await ctx.storage.getUrl(args.app.logoStorageId) : null,
       appColor: args.app.logoColor ?? null,
       role: args.role,
-      link: args.link
+      link: await createInviteLink(ctx, args.inviteId, { emailed: true })
     })
   );
   return 'emailed';

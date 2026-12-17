@@ -5,7 +5,7 @@ export type VerifyEmailProps = { url: string; to?: string };
 export const subject = () => 'Confirm your email for pushr';
 
 export const text = ({ url }: VerifyEmailProps) =>
-  `Confirm your email for pushr: ${url}\n\nThe link expires in one hour. If you didn't create a pushr account, ignore this email.\n\npushr.sh`;
+  `Confirm your email for pushr: ${url}\n\nThe link expires in one hour. If you didn't create a pushr account, don't confirm it: someone else chose its password. Ignore this email.\n\npushr.sh`;
 
 export default function VerifyEmailEmail({ url, to }: VerifyEmailProps) {
   return (
@@ -16,7 +16,7 @@ export default function VerifyEmailEmail({ url, to }: VerifyEmailProps) {
       body="Confirming lets you accept invites to shared senders and recover your account if you forget your password."
       details={<Facts rows={[...(to ? [['Email', to] as [string, string]] : []), ['Link expires', 'In 1 hour']]} />}
       cta={{ label: 'Confirm email', url }}
-      footnote="If you didn't create a pushr account, ignore this email."
+      footnote="If you didn't create a pushr account, don't confirm it: someone else chose its password. Ignore this email."
     />
   );
 }

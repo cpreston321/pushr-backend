@@ -135,6 +135,7 @@ Set these with `bunx convex env set NAME value`. The full list is in [`.env.exam
 | Variable                                         | What it does                                                                                      |
 | ------------------------------------------------ | ------------------------------------------------------------------------------------------------- |
 | `RESEND_API_KEY`, `EMAIL_FROM`                   | Sends invite, password-reset and email-confirmation emails through [Resend](https://resend.com). Set both: the default sender is pushr.sh's, which your Resend account can't send as. Without them, emails are logged instead, and the app tells you to share invite links yourself. |
+| `RESEND_WEBHOOK_SECRET`                          | Optional. The signing secret of a Resend webhook pointed at `<site URL>/resend-webhook` (all `email.*` events), so pushr stops mailing addresses that bounce or report spam. |
 | `EXPO_ACCESS_TOKEN`                              | Authenticates with Expo Push. Optional; unauthenticated works for personal use.                   |
 
 </details>

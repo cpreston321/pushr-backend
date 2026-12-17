@@ -4,6 +4,7 @@ import { render } from '@react-email/render';
 import { v } from 'convex/values';
 import { createElement, type ComponentType } from 'react';
 import { internalAction } from './_generated/server';
+import { internal } from './_generated/api';
 import { sendEmail, type Template } from './lib/email';
 import { TEMPLATES } from './lib/mailRegistry';
 
@@ -24,16 +25,17 @@ export const send = internalAction({
     replyTo: v.optional(v.string()),
     unsubscribeUrl: v.optional(v.string())
   },
-  handler: async (_ctx, email) => {
+  handler: async (ctx, email) => {
+    if (await ctx.runQuery(internal.emailEvents.bounced, { to: email.to })) return;
     if (email.html !== undefined && email.subject !== undefined) {
-      return await sendEmail({ to: email.to, subject: email.subject, html: email.html, text: email.text ?? '' });
+      return await sendEmail(ctx, { to: email.to, subject: email.subject, html: email.html, text: email.text ?? '' });
     }
     // Each entry's props match its own component, which the union of all five can't express.
     const entry = TEMPLATES[email.template as Template] as unknown as AnyEntry | undefined;
     if (!entry) throw new Error(`Unknown email template "${email.template}"`);
     const props = email.props as object;
     const html = await render(createElement(entry.component, props));
-    await sendEmail({
+    await sendEmail(ctx, {
       to: email.to,
       subject: entry.subject(props),
       html,

@@ -10,11 +10,24 @@ import { components, internal } from './_generated/api';
 import type { DataModel } from './_generated/dataModel';
 import authConfig from './auth.config';
 import schema from './betterAuth/schema';
-import { passwordChangedEmail, resetPasswordEmail, verifyEmailEmail, welcomeEmail, type Email } from './lib/email';
+import { kindOf, passwordChangedEmail, resetPasswordEmail, verifyEmailEmail, welcomeEmail, type Email } from './lib/email';
 import { SELF_HOSTED } from './lib/deployment';
 import { appleSignInEnabled, googleClientId } from './lib/features';
+import { twoFactor } from 'better-auth/plugins';
+import { deviceNameFrom, pushrAccount } from './lib/accountSecurity';
 
 const DASHBOARD_URL = process.env.DASHBOARD_URL ?? 'https://app.pushr.sh';
+
+/**
+ * Whether a password account must confirm its email before it can sign in
+ * (Apple and Google confirm theirs). Off unless REQUIRE_EMAIL_VERIFICATION is
+ * "true": apps before 1.3 don't expect a sign-up without a session, so turn it
+ * on once those have mostly updated. Never on a self-hosted server, which may
+ * have no way to send email.
+ */
+function confirmFirst(): boolean {
+  return !SELF_HOSTED && process.env.REQUIRE_EMAIL_VERIFICATION === 'true';
+}
 
 export const authComponent = createClient<DataModel, typeof schema>(components.betterAuth, {
   local: { schema },
@@ -25,10 +38,11 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => ({
   appName: 'pushr',
   baseURL: process.env.SITE_URL,
   secret: process.env.BETTER_AUTH_SECRET,
-  // Better Auth blocks requests whose Origin isn't on this list. Mobile
-  // builds send `pushr://` (the Expo URL scheme); the dev client also sends
-  // `exp://…` in some flows. The bare scheme covers production; the wildcard
-  // covers Expo Go / dev-client variants.
+  // Better Auth blocks requests whose Origin isn't on this list, and only
+  // redirects (password-reset and verification links) to these. Every app
+  // build sends `pushr://` (lib/backend.ts); `pushr://*` lets its own links
+  // through. No `exp://*`: that scheme is Expo Go's, which loads whatever host
+  // the link names, so a reset link could be pointed at someone else's.
   // appleid.apple.com: Sign in with Apple posts back from Apple's origin.
   // pushr.sh: where emailed verification links land afterwards.
   // DASHBOARD_URL: the web dashboard (app.pushr.sh), on any server.
@@ -36,7 +50,6 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => ({
     process.env.SITE_URL!,
     'pushr://',
     'pushr://*',
-    'exp://*',
     'https://appleid.apple.com',
     'https://pushr.sh',
     DASHBOARD_URL,
@@ -48,8 +61,10 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => ({
     // Verification is soft: unverified accounts can sign in, and only the
     // actions that trust the address (claiming invites, admin Pro) or reach
     // other people and servers (inviting, uptime checks) require it.
-    requireEmailVerification: false,
+    requireEmailVerification: confirmFirst(),
     resetPasswordTokenExpiresIn: 60 * 60,
+    // Whoever had the old password is signed out too, not just left with it changed.
+    revokeSessionsOnPasswordReset: true,
     sendResetPassword: async ({ user, url }) => {
       await queueEmail(ctx, resetPasswordEmail(user.email, url));
     },
@@ -59,7 +74,12 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => ({
   },
   emailVerification: {
     sendOnSignUp: true,
-    autoSignInAfterVerification: true,
+    // Refused password sign-ins get a fresh link, when confirming comes first.
+    sendOnSignIn: confirmFirst(),
+    // Opening the link mustn't sign anyone in when confirming comes first: an
+    // account someone else registered with your address would then be yours to
+    // use, and theirs, with the password they chose.
+    autoSignInAfterVerification: !confirmFirst(),
     // At sign-up this is the welcome email, confirm button included, so a new
     // account gets one email rather than two. "Resend" taps get the short one.
     sendVerificationEmail: async ({ user, url }, request) => {
@@ -128,13 +148,22 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => ({
         }
         return;
       }
-      if (endpoint.path !== '/sign-in/email' || !('runMutation' in ctx)) return;
+      if (!('runMutation' in ctx)) return;
+      const returned = endpoint.context.returned;
+      // Wrong passwords stay counted until the whole sign-in succeeds, code step included.
+      if (endpoint.path === '/two-factor/verify-totp' || endpoint.path === '/two-factor/verify-backup-code') {
+        const user = (returned as { user?: { email?: unknown } } | undefined)?.user;
+        if (!(returned instanceof APIError) && typeof user?.email === 'string') {
+          await ctx.runMutation(internal.signInThrottle.clear, { email: user.email });
+        }
+        return;
+      }
+      if (endpoint.path !== '/sign-in/email') return;
       const email = (endpoint.body as { email?: unknown } | undefined)?.email;
       if (typeof email !== 'string') return;
-      const returned = endpoint.context.returned;
       if (returned instanceof APIError) {
         if (returned.statusCode === 401) await ctx.runMutation(internal.signInThrottle.recordFailure, { email });
-      } else {
+      } else if (!(returned as { twoFactorRedirect?: unknown } | undefined)?.twoFactorRedirect) {
         await ctx.runMutation(internal.signInThrottle.clear, { email });
       }
     })
@@ -147,7 +176,20 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => ({
       allowDifferentEmails: true
     }
   },
+  session: {
+    additionalFields: {
+      deviceName: { type: 'string', required: false, input: false }
+    }
+  },
   databaseHooks: {
+    session: {
+      create: {
+        before: async (session, endpoint) => {
+          const deviceName = deviceNameFrom(endpoint?.headers);
+          return deviceName ? { data: { ...session, deviceName } } : undefined;
+        }
+      }
+    },
     user: {
       create: {
         // Sign in with Apple accounts arrive verified, so no verification
@@ -215,6 +257,17 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => ({
     // session travels in a header the dashboard keeps, not a cookie. Cloud
     // shares pushr.sh's cookie through the site's /api/auth proxy instead.
     ...(SELF_HOSTED ? [crossDomain({ siteUrl: DASHBOARD_URL })] : []),
+    // Codes from an authenticator app, asked for after a password sign-in.
+    // Apple and Google sign-ins have their own second step.
+    // Ten wrong codes in a row lock code entry for an hour. Better Auth keeps the
+    // count on the account, across sign-ins, so a known password gives a few
+    // hundred guesses a day at most, and the owner is emailed when it locks.
+    twoFactor({
+      issuer: 'pushr',
+      backupCodeOptions: { amount: 10, length: 10 },
+      accountLockout: { maxFailedAttempts: 10, durationSeconds: 60 * 60 }
+    }),
+    pushrAccount(ctx),
   ]
 }) satisfies BetterAuthOptions;
 
@@ -240,7 +293,7 @@ const APP_SESSION_MS = 60 * DAY_MS;
 /** The iOS app sends `pushr://` as its Origin (lib/backend.ts), and every build since the first has. */
 function fromApp(headers: Headers | undefined): boolean {
   const origin = headers?.get('origin') ?? '';
-  return origin.startsWith('pushr://') || origin.startsWith('exp://');
+  return origin.startsWith('pushr://');
 }
 
 type HookCtx = Parameters<Parameters<typeof createAuthMiddleware>[0]>[0];
@@ -305,8 +358,10 @@ async function takeGooglePhoto(
  */
 async function queueEmail(ctx: GenericCtx<DataModel>, email: Email): Promise<void> {
   if (!('runMutation' in ctx) || !('scheduler' in ctx)) return;
-  if (!(await ctx.runMutation(internal.emailThrottle.take, { email: email.to }))) {
-    console.warn('[email] throttled an account email');
+  const kind = kindOf(email);
+  if (!(await ctx.runMutation(internal.emailThrottle.take, { email: email.to, kind }))) {
+    if (kind === 'alert') console.error(`[email] dropped a security notice (${email.template}): address over its hourly budget`);
+    else console.warn('[email] throttled an account email');
     return;
   }
   await ctx.scheduler.runAfter(0, internal.emails.send, email);

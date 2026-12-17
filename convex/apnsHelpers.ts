@@ -1,6 +1,6 @@
 import { v, ConvexError } from 'convex/values';
-import { internalMutation, internalQuery } from './_generated/server';
-import type { Id } from './_generated/dataModel';
+import { internalMutation, internalQuery, type QueryCtx } from './_generated/server';
+import type { Doc, Id } from './_generated/dataModel';
 import { pushRecipients } from './lib/sharing';
 
 /** The step's sends to Android devices (`expoPush.deliverLiveUpdate`), added to the APNs counts. */
@@ -95,6 +95,24 @@ export const getPushToStartTokensForSourceApp = internalQuery({
   }
 });
 
+/**
+ * Whether an activity's update token may still be sent to: the phone that
+ * reported it must belong to someone who still gets the sender's pushes, so a
+ * member removed mid-activity stops getting its updates.
+ */
+async function stillReaches(
+  ctx: QueryCtx,
+  row: Doc<'liveActivities'>,
+  device: Doc<'devices'> | null
+): Promise<boolean> {
+  if (!row.pushUpdateToken) return false;
+  if (!row.deviceId) return true;
+  if (!device) return false;
+  const app = await ctx.db.get(row.sourceAppId);
+  if (!app) return false;
+  return device.ownerId === app.ownerId || (await pushRecipients(ctx, app)).includes(device.ownerId);
+}
+
 export const getActivityByOwner = internalQuery({
   args: { ownerId: v.string(), activityId: v.string() },
   handler: async (ctx, args) => {
@@ -109,7 +127,7 @@ export const getActivityByOwner = internalQuery({
     const device = row.deviceId ? await ctx.db.get(row.deviceId) : null;
     return {
       activityId: row.activityId,
-      pushUpdateToken: row.pushUpdateToken,
+      pushUpdateToken: (await stillReaches(ctx, row, device)) ? row.pushUpdateToken : undefined,
       environment: device?.apnsEnvironment,
       pushUpdateTokenAt: row.pushUpdateTokenAt,
       deviceId: row.deviceId,
@@ -130,7 +148,7 @@ export const getActivityById = internalQuery({
     const device = row.deviceId ? await ctx.db.get(row.deviceId) : null;
     return {
       activityId: row.activityId,
-      pushUpdateToken: row.pushUpdateToken,
+      pushUpdateToken: (await stillReaches(ctx, row, device)) ? row.pushUpdateToken : undefined,
       environment: device?.apnsEnvironment,
       lastState: row.lastState,
       endedAt: row.endedAt

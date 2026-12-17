@@ -284,13 +284,14 @@ export const create = mutation({
 });
 
 export const listMine = query({
-  args: {},
-  handler: async (ctx) => {
+  args: { sourceAppId: v.optional(v.id('sourceApps')) },
+  handler: async (ctx, args) => {
     const userId = await requireAuth(ctx);
     const accessible = await listAccessibleSourceApps(ctx, userId);
+    const visible = args.sourceAppId ? accessible.filter(({ app }) => app._id === args.sourceAppId) : accessible;
     const out: Array<Doc<'heartbeats'> & { sourceAppName: string; canEdit: boolean; onHold: boolean; outages: { startedAt: number; endedAt: number | null }[] }> = [];
     const held = new Map<string, Promise<Set<string>>>();
-    for (const { app, role } of accessible) {
+    for (const { app, role } of visible) {
       const rows = await ctx.db
         .query('heartbeats')
         .withIndex('by_sourceApp_and_name', (q) => q.eq('sourceAppId', app._id))

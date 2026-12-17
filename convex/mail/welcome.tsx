@@ -10,7 +10,7 @@ import { bgcolor, C, Layout, MONO, SITE } from './_layout';
 export type WelcomeProps = { name?: string | null; confirmUrl?: string };
 
 const firstName = (name?: string | null) => name?.trim().split(/\s+/)[0];
-const FOOTNOTE = "You're getting this because you created a pushr account. If that wasn't you, ignore this email.";
+const FOOTNOTE = "You're getting this because a pushr account was created with this address. If that wasn't you, don't confirm it: someone else chose the password. Ignore this email.";
 
 export const subject = () => 'Welcome to pushr';
 

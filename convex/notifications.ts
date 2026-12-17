@@ -140,11 +140,14 @@ export const history = query({
  * unpaginated — for consumers that want a small fixed window rather than a
  * scrollable feed (the home-screen widget snapshot).
  *
+ * `unreadOnly` returns the newest unread ones instead, walking the unread index
+ * rather than the newest rows of each app.
+ *
  * Keeps the merge-and-slice shape on purpose: at this size the read is
  * `limit × app-count` with a small limit, and a cursor would buy nothing.
  */
 export const listRecent = query({
-  args: { limit: v.optional(v.number()) },
+  args: { limit: v.optional(v.number()), unreadOnly: v.optional(v.boolean()) },
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx);
     const limit = Math.min(args.limit ?? 20, LIST_RECENT_MAX);
@@ -153,12 +156,19 @@ export const listRecent = query({
 
     const perApp = await Promise.all(
       accessible.map(async (access) => {
-        const rows = await ctx.db
-          .query('notifications')
-          .withIndex('by_sourceApp_created', (q) => q.eq('sourceAppId', access.app._id))
-          .order('desc')
-          .filter((q) => q.and(q.neq(q.field('pending'), true), q.eq(q.field('replacedBy'), undefined)))
-          .take(limit);
+        const rows = args.unreadOnly
+          ? await ctx.db
+              .query('notifications')
+              .withIndex('by_sourceApp_read', (q) => q.eq('sourceAppId', access.app._id).eq('readAt', undefined))
+              .order('desc')
+              .filter((q) => q.and(q.neq(q.field('pending'), true), q.eq(q.field('replacedBy'), undefined)))
+              .take(limit)
+          : await ctx.db
+              .query('notifications')
+              .withIndex('by_sourceApp_created', (q) => q.eq('sourceAppId', access.app._id))
+              .order('desc')
+              .filter((q) => q.and(q.neq(q.field('pending'), true), q.eq(q.field('replacedBy'), undefined)))
+              .take(limit);
         const shown = await Promise.all(rows.map((n) => inMemberFeed(ctx, userId, access, n)));
         return rows.filter((_, i) => shown[i]);
       })
@@ -227,6 +237,45 @@ export const setRead = mutation({
     } else if (!args.read && row.readAt) {
       await ctx.db.patch(args.id, { readAt: undefined });
     }
+  }
+});
+
+/** The most ids one `setReadMany` call takes. */
+export const SET_READ_MANY_MAX = 200;
+
+/**
+ * `setRead` for a group: one transaction instead of one request per push.
+ * Rows that are gone or that the caller can't see are skipped, so one push
+ * deleted a moment ago doesn't fail the rest. Returns how many changed.
+ */
+export const setReadMany = mutation({
+  args: { ids: v.array(v.id('notifications')), read: v.boolean() },
+  handler: async (ctx, args) => {
+    const userId = await requireAuth(ctx);
+    if (args.ids.length > SET_READ_MANY_MAX) {
+      throw new ConvexError(`At most ${SET_READ_MANY_MAX} pushes at a time`);
+    }
+    const access = new Map<Id<'sourceApps'>, boolean>();
+    const now = Date.now();
+    let changed = 0;
+    for (const id of new Set(args.ids)) {
+      const row = await ctx.db.get(id);
+      if (!row) continue;
+      let allowed = access.get(row.sourceAppId);
+      if (allowed === undefined) {
+        allowed = (await getSourceAppRole(ctx, row.sourceAppId, userId)) !== null;
+        access.set(row.sourceAppId, allowed);
+      }
+      if (!allowed) continue;
+      if (args.read && !row.readAt) {
+        await ctx.db.patch(id, { readAt: now });
+        changed++;
+      } else if (!args.read && row.readAt) {
+        await ctx.db.patch(id, { readAt: undefined });
+        changed++;
+      }
+    }
+    return changed;
   }
 });
 
@@ -328,13 +377,19 @@ export const deleteOne = mutation({
 const CLEAR_BATCH = 200;
 
 /** One bounded batch of `clearAll`; returns how many notifications it deleted. */
-async function clearBatch(ctx: MutationCtx, ownerId: string, sourceAppId?: Id<'sourceApps'>) {
+async function clearBatch(
+  ctx: MutationCtx,
+  ownerId: string,
+  sourceAppId?: Id<'sourceApps'>,
+  newestFirst?: boolean
+) {
   // Someone else's app is cleared by clearSharedApps; scanning it here would read its whole history.
   if (sourceAppId && (await ctx.db.get(sourceAppId))?.ownerId !== ownerId) return 0;
   const batch = sourceAppId
     ? await ctx.db
         .query('notifications')
         .withIndex('by_sourceApp_created', (q) => q.eq('sourceAppId', sourceAppId))
+        .order(newestFirst ? 'desc' : 'asc')
         // The by-app index isn't scoped to the caller, so drop anything
         // they don't own — same rule the unfiltered path gets for free.
         .filter((q) => q.eq(q.field('ownerId'), ownerId))
@@ -342,6 +397,7 @@ async function clearBatch(ctx: MutationCtx, ownerId: string, sourceAppId?: Id<'s
     : await ctx.db
         .query('notifications')
         .withIndex('by_owner_created', (q) => q.eq('ownerId', ownerId))
+        .order(newestFirst ? 'desc' : 'asc')
         .take(CLEAR_BATCH);
   for (const n of batch) {
     await deleteNotificationCascade(ctx, n._id);
@@ -355,17 +411,18 @@ async function clearBatch(ctx: MutationCtx, ownerId: string, sourceAppId?: Id<'s
  * and fails every time. Returns 0 only when there was nothing to clear.
  */
 export const clearAll = mutation({
-  args: { sourceAppId: v.optional(v.id('sourceApps')) },
+  args: { sourceAppId: v.optional(v.id('sourceApps')), newestFirst: v.optional(v.boolean()) },
   handler: async (ctx, args) => {
     const ownerId = await requireAuth(ctx);
-    const deleted = await clearBatch(ctx, ownerId, args.sourceAppId);
+    const deleted = await clearBatch(ctx, ownerId, args.sourceAppId, args.newestFirst);
     if (deleted === CLEAR_BATCH) {
       await ctx.scheduler.runAfter(0, internal.notifications.clearAllContinue, {
         ownerId,
-        sourceAppId: args.sourceAppId
+        sourceAppId: args.sourceAppId,
+        newestFirst: args.newestFirst
       });
     }
-    return deleted + (await clearSharedApps(ctx, ownerId, args.sourceAppId));
+    return deleted + (await clearSharedApps(ctx, ownerId, args.sourceAppId, args.newestFirst));
   }
 });
 
@@ -373,7 +430,12 @@ export const clearAll = mutation({
  * Clear the apps shared with the caller: an editor's deletes their pushes, a
  * viewer's empties only their own feed. Returns 0 only when nothing went.
  */
-async function clearSharedApps(ctx: MutationCtx, userId: string, sourceAppId?: Id<'sourceApps'>) {
+async function clearSharedApps(
+  ctx: MutationCtx,
+  userId: string,
+  sourceAppId?: Id<'sourceApps'>,
+  newestFirst?: boolean
+) {
   const memberships = await ctx.db
     .query('sourceAppMembers')
     .withIndex('by_user', (q) => q.eq('userId', userId))
@@ -384,7 +446,7 @@ async function clearSharedApps(ctx: MutationCtx, userId: string, sourceAppId?: I
     if (!m.acceptedAt || (sourceAppId && m.sourceAppId !== sourceAppId)) continue;
     if (m.role === 'editor') {
       const app = await ctx.db.get(m.sourceAppId);
-      if (app && !app.revokedAt) cleared += await clearApp(ctx, m.sourceAppId);
+      if (app && !app.revokedAt) cleared += await clearApp(ctx, m.sourceAppId, newestFirst);
       continue;
     }
     const newer = await ctx.db
@@ -403,29 +465,37 @@ async function clearSharedApps(ctx: MutationCtx, userId: string, sourceAppId?: I
 }
 
 /** One batch of an app's pushes, the rest in the background. */
-async function clearApp(ctx: MutationCtx, sourceAppId: Id<'sourceApps'>) {
+async function clearApp(ctx: MutationCtx, sourceAppId: Id<'sourceApps'>, newestFirst?: boolean) {
   const batch = await ctx.db
     .query('notifications')
     .withIndex('by_sourceApp_created', (q) => q.eq('sourceAppId', sourceAppId))
+    .order(newestFirst ? 'desc' : 'asc')
     .take(CLEAR_BATCH);
   for (const n of batch) await deleteNotificationCascade(ctx, n._id);
   if (batch.length === CLEAR_BATCH) {
-    await ctx.scheduler.runAfter(0, internal.notifications.clearAppContinue, { sourceAppId });
+    await ctx.scheduler.runAfter(0, internal.notifications.clearAppContinue, {
+      sourceAppId,
+      newestFirst
+    });
   }
   return batch.length;
 }
 
 export const clearAppContinue = internalMutation({
-  args: { sourceAppId: v.id('sourceApps') },
+  args: { sourceAppId: v.id('sourceApps'), newestFirst: v.optional(v.boolean()) },
   handler: async (ctx, args) => {
-    await clearApp(ctx, args.sourceAppId);
+    await clearApp(ctx, args.sourceAppId, args.newestFirst);
   }
 });
 
 export const clearAllContinue = internalMutation({
-  args: { ownerId: v.string(), sourceAppId: v.optional(v.id('sourceApps')) },
+  args: {
+    ownerId: v.string(),
+    sourceAppId: v.optional(v.id('sourceApps')),
+    newestFirst: v.optional(v.boolean())
+  },
   handler: async (ctx, args) => {
-    const deleted = await clearBatch(ctx, args.ownerId, args.sourceAppId);
+    const deleted = await clearBatch(ctx, args.ownerId, args.sourceAppId, args.newestFirst);
     if (deleted === CLEAR_BATCH) {
       await ctx.scheduler.runAfter(0, internal.notifications.clearAllContinue, args);
     }

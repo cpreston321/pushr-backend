@@ -4,6 +4,9 @@ import InviteAccepted, * as inviteAccepted from '../mail/inviteAccepted';
 import PasswordChanged, * as passwordChanged from '../mail/passwordChanged';
 import PhoneStopped, * as phoneStopped from '../mail/phoneStopped';
 import ResetPassword, * as resetPassword from '../mail/resetPassword';
+import TwoFactorOff, * as twoFactorOff from '../mail/twoFactorOff';
+import BackupCodeUsed, * as backupCodeUsed from '../mail/backupCodeUsed';
+import AccountAlert, * as accountAlert from '../mail/accountAlert';
 import VerifyEmail, * as verifyEmail from '../mail/verifyEmail';
 import Welcome, * as welcome from '../mail/welcome';
 import type { EmailProps, Template } from './email';
@@ -23,4 +26,7 @@ export const TEMPLATES: { [T in Template]: Entry<T> } = {
   'phone-stopped': { component: PhoneStopped, subject: phoneStopped.subject, text: phoneStopped.text },
   'password-changed': { component: PasswordChanged, subject: passwordChanged.subject, text: passwordChanged.text },
   'invite-accepted': { component: InviteAccepted, subject: inviteAccepted.subject, text: inviteAccepted.text },
+  'two-factor-off': { component: TwoFactorOff, subject: twoFactorOff.subject, text: twoFactorOff.text },
+  'backup-code-used': { component: BackupCodeUsed, subject: backupCodeUsed.subject, text: backupCodeUsed.text },
+  'account-alert': { component: AccountAlert, subject: accountAlert.subject, text: accountAlert.text },
 };

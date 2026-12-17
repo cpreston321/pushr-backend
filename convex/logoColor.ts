@@ -94,19 +94,36 @@ export const extractPageLogo = internalAction({
  */
 function decode(bytes: Uint8Array): { data: Uint8Array | Uint8ClampedArray; width: number; height: number } | null {
   if (isPng(bytes)) {
+    // The header's size is what decoding allocates; a few KB of PNG can claim
+    // gigapixels, so anything that large is left without a color.
+    const width = readU32(bytes, 16);
+    const height = readU32(bytes, 20);
+    if (width * height > MAX_PIXELS) return null;
     const img = decodePng(bytes);
     // fast-png yields 8- or 16-bit samples and 1–4 channels; normalize to RGBA.
     return { data: toRgba8(img.data, img.channels, img.depth, img.width * img.height), width: img.width, height: img.height };
   }
   if (isJpeg(bytes)) {
     // `formatAsRGBA` keeps the 4-byte stride `samplePixels` walks.
-    const img = jpeg.decode(bytes, { useTArray: true, formatAsRGBA: true });
+    const img = jpeg.decode(bytes, {
+      useTArray: true,
+      formatAsRGBA: true,
+      maxResolutionInMP: MAX_PIXELS / 1_000_000,
+      maxMemoryUsageInMB: 128
+    });
     return { data: img.data, width: img.width, height: img.height };
   }
   // HEIC/WebP/anything else: no decoder, so leave the color unset.
   return null;
 }
 
+
+/** About a 12-megapixel phone photo with room to spare; real logos are far smaller. */
+const MAX_PIXELS = 16_000_000;
+
+function readU32(b: Uint8Array, at: number): number {
+  return ((b[at] << 24) >>> 0) + (b[at + 1] << 16) + (b[at + 2] << 8) + b[at + 3];
+}
 
 function isPng(b: Uint8Array): boolean {
   return (

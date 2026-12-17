@@ -19,6 +19,7 @@ import { deleteIncidents } from './lib/monitorCleanup';
 import { requireLogoBlob } from './lib/logoBlob';
 import { myMute } from './lib/mutes';
 import { findPushrSender, senderLogoUrl } from './lib/pushrSender';
+import { cleanDescription } from './lib/senderDescription';
 
 /**
  * Decorate a source-app document for the mobile UI: resolve the logo URL,
@@ -303,6 +304,7 @@ export async function createSourceApp(
   if (args.name.trim().length === 0) {
     throw new ConvexError('Name is required');
   }
+  const description = cleanDescription(args.description);
   if (args.logoStorageId) await requireLogoBlob(ctx, args.logoStorageId);
 
   await requireSenderRoom(ctx, ownerId);
@@ -314,7 +316,7 @@ export async function createSourceApp(
   const id = await ctx.db.insert('sourceApps', {
     ownerId,
     name: args.name.trim(),
-    description: args.description?.trim() || undefined,
+    description,
     tokenHash,
     tokenPrefix,
     enabled: true,
@@ -469,10 +471,10 @@ export const rename = mutation({
   },
   handler: async (ctx, args) => {
     const userId = await requireAuth(ctx);
-    await requireSourceAppRole(ctx, args.id, userId, 'editor');
+    const { app } = await requireSourceAppRole(ctx, args.id, userId, 'editor');
     await ctx.db.patch(args.id, {
       name: args.name.trim(),
-      description: args.description?.trim() || undefined
+      description: cleanDescription(args.description, app.description)
     });
   }
 });

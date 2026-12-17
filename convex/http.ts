@@ -2,6 +2,7 @@ import { httpRouter } from 'convex/server';
 import { BACKEND_VERSION, FEATURES, MIN_APP_VERSION } from './lib/version';
 import { unsafeCallbackReason } from './lib/safeUrl';
 import { SELF_HOSTED } from './lib/deployment';
+import { resend } from './lib/resend';
 import { appleSignInEnabled, googleClientId } from './lib/features';
 import { httpAction, type ActionCtx } from './_generated/server';
 import { api, internal } from './_generated/api';
@@ -845,5 +846,15 @@ function parsePriority(v: unknown): number | undefined | 'invalid' {
   }
   return 'invalid';
 }
+
+// Resend's delivery events (lib/resend.ts); verified with RESEND_WEBHOOK_SECRET, refused without it.
+http.route({
+  path: '/resend-webhook',
+  method: 'POST',
+  handler: httpAction(async (ctx, req) => {
+    if (!process.env.RESEND_WEBHOOK_SECRET) return new Response('Not configured', { status: 503 });
+    return await resend().handleResendEventWebhook(ctx, req);
+  })
+});
 
 export default http;

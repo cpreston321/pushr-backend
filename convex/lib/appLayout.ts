@@ -104,8 +104,9 @@ export function sectionsOf<A extends App>(
 /**
  * The Organize list: each heading (a group's id, REST for what's in none, or
  * null when nothing is grouped) and the apps under it, in the order shown.
+ * A folded group is its heading alone; an app dropped on it goes at its end.
  */
-export type AppList = { heading: string | null; apps: string[] };
+export type AppList = { heading: string | null; apps: string[]; folded?: boolean };
 
 export const REST = 'rest';
 
@@ -128,6 +129,21 @@ function holding(layout: AppLayout, lists: readonly AppList[]): AppLayout {
     groups: layout.groups.map((g) => ({ ...g, appIds: under(g.id) ?? g.appIds })),
     rest: under(REST) ?? under(null) ?? []
   };
+}
+
+/** The list with these groups folded: their apps out of the way, each group one row to drop onto. */
+export function foldLists(lists: readonly AppList[], folded: ReadonlySet<string>): AppList[] {
+  return lists.map((l) =>
+    l.heading !== null && l.heading !== REST && folded.has(l.heading) ? { heading: l.heading, apps: [], folded: true } : l
+  );
+}
+
+/** A folded list after a drag, in full again: what was dropped on a folded group goes at its end. */
+export function unfoldLists(full: readonly AppList[], shown: readonly AppList[]): AppList[] {
+  return shown.map(({ heading, apps, folded }, i) => ({
+    heading,
+    apps: folded ? [...(full[i]?.apps ?? []).filter((a) => !apps.includes(a)), ...apps] : apps
+  }));
 }
 
 /** The layout after an app was dragged. Its sort stays only if it shows the app where it was dropped. */
@@ -167,7 +183,15 @@ export function rowsOf(lists: readonly AppList[]): ListRows {
   const rows: Record<string, number> = {};
   const cards: ListRows['cards'] = {};
   let total = 0;
-  for (const { heading, apps } of lists) {
+  for (const { heading, apps, folded } of lists) {
+    // An app held over a folded group lands on its heading.
+    if (folded && heading !== null) {
+      rows[heading] = total;
+      cards[heading] = { row: total, count: 0 };
+      for (const id of apps) rows[id] = total;
+      total++;
+      continue;
+    }
     if (heading !== null) rows[heading] = total++;
     cards[heading ?? ''] = { row: total, count: apps.length };
     for (const id of apps) rows[id] = total++;
@@ -178,10 +202,10 @@ export function rowsOf(lists: readonly AppList[]): ListRows {
 
 export function moveApp(lists: readonly AppList[], id: string, to: ListSpot): AppList[] {
   'worklet';
-  return lists.map(({ heading, apps }, i) => {
-    const next = apps.filter((a) => a !== id);
+  return lists.map((list, i) => {
+    const next = list.apps.filter((a) => a !== id);
     if (i === to.list) next.splice(to.at, 0, id);
-    return { heading, apps: next };
+    return { ...list, apps: next };
   });
 }
 
@@ -192,7 +216,16 @@ export function spotAt(lists: readonly AppList[], id: string, row: number): List
   let nearest = Infinity;
   let first = 0;
   for (let list = 0; list < lists.length; list++) {
-    const { heading, apps } = lists[list];
+    const { heading, apps, folded } = lists[list];
+    if (folded) {
+      const away = Math.abs(first - row);
+      if (away < nearest) {
+        nearest = away;
+        best = { list, at: 0 };
+      }
+      first++;
+      continue;
+    }
     const others = apps.filter((a) => a !== id).length;
     if (heading !== null) first++;
     for (let at = 0; at <= others; at++) {

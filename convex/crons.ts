@@ -6,8 +6,9 @@ const crons = cronJobs();
 // Daily at 03:10 UTC — low-traffic window. Each sweep paginates via the
 // scheduler so a large backlog doesn't blow the transaction budget.
 crons.cron('cleanup stale data', '10 3 * * *', internal.cleanup.runAll, {});
+crons.cron('resend email cleanup', '20 3 * * *', internal.emailEvents.cleanup, {});
 
-// Read pushes, for those who set it. First at 01:50, so the day before has been counted for Wrapped.
+// Read pushes, for those who set it. First at 01:50, once the day before has been counted.
 crons.cron('read push cleanup', '50 1,7,13,19 * * *', internal.cleanup.sweepRead, { cursor: null });
 
 // Weekly orphan sweep on Sundays at 04:00 UTC. Walks the full deliveries /

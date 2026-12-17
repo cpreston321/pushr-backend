@@ -3,7 +3,7 @@
 import { ConvexError, v } from 'convex/values';
 import { createPrivateKey, createSign } from 'node:crypto';
 import { action } from './_generated/server';
-import { components } from './_generated/api';
+import { components, internal } from './_generated/api';
 import { requireAuth } from './lib/auth';
 import { requireWithinLimit } from './lib/limits';
 
@@ -58,6 +58,8 @@ export const revokeForDeletion = action({
     if (!linked || String(linked.userId) !== userId) {
       throw new ConvexError("That Apple ID isn't the one linked to this pushr account.");
     }
+    // Apple vouched for this account just now, which is what deleting it needs.
+    await ctx.runMutation(internal.accountRecovery.recordStepUp, { userId });
 
     const token = tokens.refresh_token ?? tokens.access_token;
     if (token) {

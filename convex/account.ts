@@ -1,8 +1,9 @@
-import { v } from 'convex/values';
+import { ConvexError, v } from 'convex/values';
 import { mutation, internalMutation, type MutationCtx } from './_generated/server';
 import { deleteInviteLinks } from './lib/sharing';
 import { components, internal } from './_generated/api';
 import { requireAuthIdentity } from './lib/auth';
+import { recentlyConfirmed } from './accountRecovery';
 import { forgetUserPhoto } from './profilePhoto';
 import { purgeAppSecrets } from './sourceApps';
 import { forgetNudges } from './lib/nudges';
@@ -21,6 +22,14 @@ export const deleteAccount = mutation({
   args: {},
   handler: async (ctx) => {
     const { userId, email } = await requireAuthIdentity(ctx);
+    // A session alone isn't enough to destroy the account: the client confirms
+    // with the password, Apple or Google first, and the server checks it did.
+    if (!(await recentlyConfirmed(ctx, userId))) {
+      throw new ConvexError({
+        code: 'CONFIRM_REQUIRED',
+        message: 'Confirm it’s you first: enter your password, or sign out and back in, then delete your account.'
+      });
+    }
     await wipeAccountData(ctx, userId, email);
     // Same transaction as the wipe, so a failure can't leave a live login
     // with no data behind it.
@@ -49,7 +58,10 @@ async function wipeAccountData(ctx: MutationCtx, userId: string, email: string |
 async function deleteAuthUser(ctx: MutationCtx, userId: string) {
   await forgetUserPhoto(ctx, userId);
   await forgetNudges(ctx, userId);
-  for (const model of ['session', 'account'] as const) {
+  for (const row of await ctx.db.query('stepUps').withIndex('by_user', (q) => q.eq('userId', userId)).collect()) {
+    await ctx.db.delete(row._id);
+  }
+  for (const model of ['session', 'account', 'twoFactor'] as const) {
     await ctx.runMutation(components.betterAuth.adapter.deleteMany, {
       input: { model, where: [{ field: 'userId', value: userId }] },
       paginationOpts: { cursor: null, numItems: 1000 }

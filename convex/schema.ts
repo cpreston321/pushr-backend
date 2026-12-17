@@ -101,7 +101,9 @@ export default defineSchema({
   sourceAppInviteLinks: defineTable({
     inviteId: v.id('sourceAppInvites'),
     tokenHash: v.string(),
-    createdAt: v.number()
+    createdAt: v.number(),
+    /** Sent to the invitee by pushr's own email, never shown to the inviter, so opening it proves the inbox. */
+    emailed: v.optional(v.boolean())
   })
     .index('by_tokenHash', ['tokenHash'])
     .index('by_invite', ['inviteId']),
@@ -362,10 +364,26 @@ export default defineSchema({
     .index('by_key_at', ['key', 'at'])
     .index('by_at', ['at']),
 
+  /** When each account last proved it's them (password, or Apple when deleting). Account deletion needs a recent one. */
+  stepUps: defineTable({
+    userId: v.string(),
+    at: v.number()
+  }).index('by_user', ['userId']),
+
+  /** Addresses Resend reported as bouncing, or as marking pushr's mail as spam (emailEvents.ts). */
+  emailSuppressions: defineTable({
+    /** emailThrottle's mailboxKey. */
+    address: v.string(),
+    reason: v.union(v.literal('bounced'), v.literal('complained')),
+    at: v.number()
+  }).index('by_address', ['address']),
+
   /** Account-email send log for `emailThrottle`. Swept after a day. */
   emailSends: defineTable({
     key: v.string(),
-    sentAt: v.number()
+    sentAt: v.number(),
+    /** For byte budgets (anonymous feedback screenshots): how much this send stored. */
+    bytes: v.optional(v.number())
   })
     .index('by_key_sent', ['key', 'sentAt'])
     .index('by_sent', ['sentAt']),

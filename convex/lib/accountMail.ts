@@ -1,6 +1,6 @@
 import { components, internal } from '../_generated/api';
 import type { MutationCtx } from '../_generated/server';
-import type { Email } from './email';
+import { kindOf, type Email } from './email';
 
 /**
  * Notices pushr sends on its own (a phone went quiet, a password changed),
@@ -10,7 +10,11 @@ import type { Email } from './email';
  */
 export async function queueEmail(ctx: MutationCtx, email: Email): Promise<boolean> {
   if (!process.env.RESEND_API_KEY) return false;
-  if (!(await ctx.runMutation(internal.emailThrottle.take, { email: email.to }))) return false;
+  const kind = kindOf(email);
+  if (!(await ctx.runMutation(internal.emailThrottle.take, { email: email.to, kind }))) {
+    if (kind === 'alert') console.error(`[email] dropped a security notice (${email.template}): address over its hourly budget`);
+    return false;
+  }
   await ctx.scheduler.runAfter(0, internal.emails.send, email);
   return true;
 }

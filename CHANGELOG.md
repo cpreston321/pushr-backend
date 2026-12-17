@@ -13,6 +13,57 @@ bun install
 bun run deploy
 ```
 
+## 1.2.1
+
+Account security for the newest pushr app: two-step verification, a list of
+signed-in sessions, and email when an account changes. Older apps keep
+working, and the new screens show only on servers that list them in
+`/healthz`.
+
+`bun run deploy` installs the Resend component; there's nothing to set. To
+stop mailing addresses that bounce, point a Resend webhook at
+`<site URL>/resend-webhook` with every `email.*` event and set
+`RESEND_WEBHOOK_SECRET` to its signing secret.
+
+### Added
+
+- **Two-step verification** (`twoFactor`, `backupCodesLeft`). Password
+  accounts can turn on codes from an authenticator app, with ten backup
+  codes. Ten wrong codes in a row lock code entry for an hour.
+- **Signed-in sessions** (`sessions`): each one named by its device or
+  browser, signed out one at a time or all the others at once.
+- **Security emails** when two-step verification is turned off, a backup
+  code is used, Apple or Google is linked, or code entry locks. They have
+  their own sending budget, so resets or invites aimed at an address can't
+  crowd them out.
+- **Bounce handling** through the Resend component: an address that bounces
+  gets no more email, and one that reports spam gets only security and
+  recovery mail.
+- `accountRecovery:removeTwoFactor` (`bunx convex run`) turns two-step
+  verification off for someone who lost their authenticator and backup codes.
+  The account is emailed.
+- `setReadMany` (`readMany`), clearing newest first (`clearNewestFirst`),
+  recent unread (`unreadRecent`) and a sender's monitors on their own
+  (`monitorsByApp`), which the newest app uses to answer faster.
+
+### Changed
+
+- Deleting an account needs a recent password, Apple or Google
+  confirmation, or a fresh sign-in.
+- Resetting a password signs out every session.
+- Sender descriptions are 140 characters at most when set or changed; longer
+  ones already saved are kept.
+- Groups in a sender layout can be folded.
+- Password-reset and verification links redirect only to `pushr://`, not
+  Expo Go's `exp://`.
+
+### Fixed
+
+- Logo downloads and action callbacks connect only to the public address they
+  checked, so a host can't pass the check and then point at a private one.
+- A member removed from a shared sender stops getting its Live Activity
+  updates, and members see only their own phones' deliveries.
+
 ## 1.2.0
 
 Brings the backend up to the newest pushr app: groups, This week, profile

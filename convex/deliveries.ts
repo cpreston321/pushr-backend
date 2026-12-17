@@ -173,7 +173,8 @@ export const queuedForNotification = internalQuery({
 });
 
 /**
- * Public: list per-device delivery rows for one notification the caller owns.
+ * Public: list per-device delivery rows for one notification. Members see
+ * only their own phones; the sender's owner sees everyone's.
  * Used by the mobile UI's notification-detail view.
  */
 export const listForNotification = query({
@@ -187,7 +188,8 @@ export const listForNotification = query({
     const rows = await ctx.db
       .query('deliveries')
       .withIndex('by_notification', (q) => q.eq('notificationId', args.notificationId))
-      .collect();
+      .collect()
+      .then((all) => all.filter((r) => access.role === 'owner' || r.ownerId === userId));
     const deviceCache = new Map<Id<'devices'>, Doc<'devices'> | null>();
     const out = [];
     for (const r of rows) {

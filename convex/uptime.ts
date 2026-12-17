@@ -270,15 +270,16 @@ export const deleteByToken = internalMutation({
 // ---------------------------------------------------------------------------
 
 export const listMine = query({
-  args: {},
-  handler: async (ctx) => {
+  args: { sourceAppId: v.optional(v.id('sourceApps')) },
+  handler: async (ctx, args) => {
     const userId = await requireAuth(ctx);
     const accessible = await listAccessibleSourceApps(ctx, userId);
+    const visible = args.sourceAppId ? accessible.filter(({ app }) => app._id === args.sourceAppId) : accessible;
     const out: Array<
       Doc<'uptimeChecks'> & { sourceAppName: string; canEdit: boolean; onHold: boolean; outages: { startedAt: number; endedAt: number | null }[] }
     > = [];
     const allowances = new Map<string, Awaited<ReturnType<typeof uptimeAllowance>>>();
-    for (const { app, role } of accessible) {
+    for (const { app, role } of visible) {
       const rows = await ctx.db
         .query('uptimeChecks')
         .withIndex('by_sourceApp_and_name', (q) => q.eq('sourceAppId', app._id))
@@ -459,44 +460,27 @@ export async function probe(
   // Re-checked here as well as on save: the rule may have tightened since.
   const unsafe = unsafeMonitorUrlReason(c.url);
   if (unsafe) return { ok: false, error: unsafe.replace(/^url /, 'The address ') };
-  const host = hostToResolve(c.url);
-  const resolved = host ? await ctx.runAction(internal.resolveHost.privateReason, { host }) : null;
-  if (resolved === 'private') return { ok: false, error: 'The address must be a public host' };
-  if (resolved === 'unresolved') return { ok: false, error: `Couldn't find ${host}` };
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), c.timeoutSec * 1000);
-  const started = Date.now();
-  try {
-    const res = await fetch(c.url, {
-      method: c.method,
-      // Following a redirect could land on an internal address the URL check never saw.
-      redirect: 'manual',
-      signal: controller.signal,
-      headers: { 'User-Agent': 'pushr-uptime/1 (+https://pushr.sh/docs#uptime-checks)' }
-    });
-    const latencyMs = Date.now() - started;
-    const statusCode = res.status;
-    if (statusCode >= 400 || statusCode === 0) {
-      await res.body?.cancel().catch(() => {});
-      return { ok: false, statusCode, latencyMs, error: `HTTP ${statusCode}` };
-    }
-    if (c.keyword) {
-      const body = (await res.text()).slice(0, BODY_MAX_CHARS);
-      if (!body.includes(c.keyword)) return { ok: false, statusCode, latencyMs, error: `"${c.keyword}" not found in the response` };
-    } else {
-      await res.body?.cancel().catch(() => {});
-    }
-    return { ok: true, statusCode, latencyMs };
-  } catch (err) {
-    const aborted = controller.signal.aborted;
-    return {
-      ok: false,
-      latencyMs: Date.now() - started,
-      error: aborted ? `No response in ${c.timeoutSec}s` : (err instanceof Error ? err.message : String(err)).slice(0, 200)
-    };
-  } finally {
-    clearTimeout(timer);
+  // From a Node action whose connection is held to public addresses, so a
+  // name can't pass the check and then resolve inside (outbound.ts).
+  const res = await ctx.runAction(internal.outbound.request, {
+    url: c.url,
+    method: c.method,
+    headers: { 'User-Agent': 'pushr-uptime/1 (+https://pushr.sh/docs#uptime-checks)' },
+    timeoutMs: c.timeoutSec * 1000,
+    maxBytes: c.keyword ? BODY_MAX_CHARS * 4 : 0
+  });
+  if (!res.ok) {
+    if (res.reason === 'private') return { ok: false, error: 'The address must be a public host' };
+    if (res.reason === 'unresolved') return { ok: false, error: `Couldn't find ${hostToResolve(c.url) ?? new URL(c.url).hostname}` };
+    return { ok: false, latencyMs: res.latencyMs, error: res.reason === 'timeout' ? `No response in ${c.timeoutSec}s` : res.message };
   }
+  const { status: statusCode, latencyMs } = res;
+  if (statusCode >= 400 || statusCode === 0) return { ok: false, statusCode, latencyMs, error: `HTTP ${statusCode}` };
+  if (c.keyword) {
+    const body = new TextDecoder().decode(res.body ?? new ArrayBuffer(0)).slice(0, BODY_MAX_CHARS);
+    if (!body.includes(c.keyword)) return { ok: false, statusCode, latencyMs, error: `"${c.keyword}" not found in the response` };
+  }
+  return { ok: true, statusCode, latencyMs };
 }
 
 export const recordResult = internalMutation({

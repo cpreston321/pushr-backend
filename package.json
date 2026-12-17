@@ -1,6 +1,6 @@
 {
   "name": "pushr-backend",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": false,
   "license": "MIT",
   "type": "module",
@@ -13,18 +13,21 @@
     "emails": "email dev -d convex/mail -p 3001"
   },
   "dependencies": {
-    "@convex-dev/better-auth": "^0.12.5",
+    "@convex-dev/better-auth": "^0.13.1",
     "@convex-dev/rate-limiter": "0.3.2",
-    "@convex-dev/workpool": "^0.4.10",
+    "@convex-dev/resend": "^0.2.10",
+    "@convex-dev/workpool": "0.4.12",
     "@react-email/components": "^1.0.12",
-    "@react-email/render": "^2.1.0",
-    "better-auth": "1.6.11",
-    "convex": "^1.45.0",
-    "convex-helpers": "^0.1.123",
+    "@react-email/render": "^2.2.0",
+    "better-auth": "1.7.30",
+    "convex": "^1.51.2",
+    "convex-helpers": "^0.1.134",
     "fast-png": "^8.0.0",
+    "jose": "^6.1.3",
     "jpeg-js": "^0.4.4",
     "react": "19.2.3",
-    "react-dom": "19.2.3"
+    "react-dom": "19.2.3",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@react-email/preview-server": "5.2.10",
